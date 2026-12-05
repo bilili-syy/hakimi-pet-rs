@@ -185,13 +185,20 @@ mod tests {
         assert_eq!(lerp_xf(&a, &b, 2.0), b);
     }
 
-    /// 手动看舞姿：HAKIMI_SNAP=dir cargo test dance_snapshot -- --ignored
+    /// 离线舞姿渲染回归；设置 `HAKIMI_SNAP=dir` 可保留输出的 PNG 供肉眼检查
     #[test]
-    #[ignore]
     fn dance_snapshot() {
         use crate::render::{FxShape, FxSprite, Renderer, Scene};
         use crate::types::Face;
-        let dir = std::env::var("HAKIMI_SNAP").unwrap_or_else(|_| ".".into());
+        let keep = std::env::var("HAKIMI_SNAP").ok();
+        let dir = match &keep {
+            Some(d) => std::path::PathBuf::from(d),
+            None => {
+                let d = std::env::temp_dir().join(format!("hk-dance-snap-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&d);
+                d
+            }
+        };
         let mut r = Renderer::new();
         let shots = [(Move::Sway, 0.0, 1.0, Face::Dance, 1.0), (Move::Spin, 0.35, 0.3, Face::Love, 1.0), (Move::Jump, 0.0, 0.5, Face::Happy, -1.0), (Move::Squat, 0.0, 0.5, Face::Surprised, 1.0)];
         for (i, (m, sp, bp, face, flip)) in shots.iter().enumerate() {
@@ -209,7 +216,12 @@ mod tests {
                 ..Scene::default()
             };
             r.draw(&sc, 1.0);
-            r.pixmap().unwrap().save_png(format!("{dir}/dance{i}.png")).unwrap();
+            let out = dir.join(format!("dance{i}.png"));
+            r.pixmap().unwrap().save_png(&out).unwrap();
+            assert!(out.metadata().unwrap().len() > 100);
+        }
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

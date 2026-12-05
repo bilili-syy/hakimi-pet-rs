@@ -1,6 +1,6 @@
 name: Release
 
-# 推一个 vX.Y.Z 的 tag 就自动编译，并把 exe 传到同名 Release
+# 推一个 vX.Y.Z 的 tag 就自动编译，并把 exe 与 SHA256 校验文件传到同名 Release
 on:
   push:
     tags: ['v*']
@@ -24,10 +24,16 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release
-      - name: Package
+      - name: Package & SHA256
         shell: bash
-        run: cp target/release/hakimi-pet.exe "hakimi-pet-${GITHUB_REF_NAME}-windows-x64.exe"
+        run: |
+          asset="hakimi-pet-${GITHUB_REF_NAME}-windows-x64.exe"
+          cp target/release/hakimi-pet.exe "$asset"
+          sha256sum "$asset" > "${asset}.sha256"
+          cat "${asset}.sha256"
       - uses: softprops/action-gh-release@v2
         with:
-          files: hakimi-pet-${{ github.ref_name }}-windows-x64.exe
+          files: |
+            hakimi-pet-${{ github.ref_name }}-windows-x64.exe
+            hakimi-pet-${{ github.ref_name }}-windows-x64.exe.sha256
           generate_release_notes: true

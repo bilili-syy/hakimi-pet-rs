@@ -830,11 +830,18 @@ mod tests {
         assert!(r.bubble_rect.is_some());
     }
 
-    /// 手动看效果：HAKIMI_SNAP=out.png cargo test snapshot -- --ignored
+    /// 离线整图渲染回归；设置 `HAKIMI_SNAP=out.png` 可保留输出文件供肉眼检查
     #[test]
-    #[ignore]
     fn snapshot() {
-        let out = std::env::var("HAKIMI_SNAP").unwrap_or_else(|_| "snap.png".into());
+        let keep = std::env::var("HAKIMI_SNAP").ok();
+        let tmp_dir = std::env::temp_dir().join(format!("hk-render-snap-{}", std::process::id()));
+        let out = match &keep {
+            Some(p) => p.clone(),
+            None => {
+                let _ = std::fs::create_dir_all(&tmp_dir);
+                tmp_dir.join("snap.png").to_string_lossy().into_owned()
+            }
+        };
         let mut r = Renderer::new();
         let mut sc = Scene::default();
         sc.outfits = vec!["glasses".into()];
@@ -856,15 +863,28 @@ mod tests {
         sc2.flip = -1.0;
         sc2.bubble = Some(BubbleView { text: "欢迎回来，主人喵～".into(), opacity: 0.8, scroll: 0.0 });
         r.draw(&sc2, 1.0);
-        r.pixmap().unwrap().save_png(out.replace(".png", "2.png")).unwrap();
+        let out2 = out.replace(".png", "2.png");
+        r.pixmap().unwrap().save_png(&out2).unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 100);
+        assert!(std::fs::metadata(&out2).unwrap().len() > 100);
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 
-    /// 手动看贴片对位：HAKIMI_SNAP=dir cargo test live_snapshot -- --ignored
+    /// 离线贴片对位回归；设置 `HAKIMI_SNAP=dir` 可保留输出图供肉眼检查
     /// 每个有贴片的表情出一张：左 原图 / 中 闭眼 / 右 张嘴（脸部裁剪放大）
     #[test]
-    #[ignore]
     fn live_snapshot() {
-        let dir = std::env::var("HAKIMI_SNAP").unwrap_or_else(|_| ".".into());
+        let keep = std::env::var("HAKIMI_SNAP").ok();
+        let dir = match &keep {
+            Some(d) => std::path::PathBuf::from(d),
+            None => {
+                let d = std::env::temp_dir().join(format!("hk-live-snap-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&d);
+                d
+            }
+        };
         let mut r = Renderer::new();
         let faces = [(Face::Idle, ""), (Face::Happy, ""), (Face::Think, ""), (Face::Shy, ""), (Face::Love, ""), (Face::Surprised, ""), (Face::Hungry, ""), (Face::Stare, ""), (Face::Walk1, ""),
             (Face::Idle, "maid"), (Face::Love, "maid"), (Face::Think, "maid"), (Face::Hungry, "maid"), (Face::Idle, "xmas"), (Face::Think, "jk")];
@@ -884,7 +904,8 @@ mod tests {
                 sheet.draw_pixmap((col as f32 * cw) as i32, (row as f32 * ch) as i32, crop.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             }
         }
-        sheet.save_png(format!("{dir}/live_sheet.png")).unwrap();
+        let sheet_path = dir.join("live_sheet.png");
+        sheet.save_png(&sheet_path).unwrap();
         // 扭曲幅度：吸气顶点 vs 呼气、发梢左右
         let mut sc = Scene::default();
         let mut strip = Pixmap::new((WIN_W as f32 * 2.0 * 3.0) as u32, (WIN_H as f32 * 2.0) as u32).unwrap();
@@ -894,7 +915,13 @@ mod tests {
             r.draw(&sc, 2.0);
             strip.draw_pixmap((i as f32 * WIN_W as f32 * 2.0) as i32, 0, r.pixmap().unwrap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
-        strip.save_png(format!("{dir}/live_warp.png")).unwrap();
+        let warp_path = dir.join("live_warp.png");
+        strip.save_png(&warp_path).unwrap();
+        assert!(sheet_path.metadata().unwrap().len() > 100);
+        assert!(warp_path.metadata().unwrap().len() > 100);
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -929,7 +956,7 @@ mod tests {
 
     /// 手动测性能：cargo test --release bench -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "manual performance benchmark; run with --ignored --nocapture"]
     fn bench() {
         let mut r = Renderer::new();
         let mut sc = Scene::default();
