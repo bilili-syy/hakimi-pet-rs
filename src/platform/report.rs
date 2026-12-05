@@ -104,13 +104,14 @@ pub fn reveal(path: &std::path::Path) {
 /// 画出周报的原始 Pixmap（供存盘和设置页实时缩略图共用）
 pub fn render_pixmap(memories: Vec<String>) -> Option<(report::Report, tiny_skia::Pixmap)> {
     let r = current(memories);
-    let costume = crate::core::config::get().costume;
+    let cfg = crate::core::config::get();
+    let costume = &cfg.costume;
     let face = crate::services::emotion::Emotion::ALL
         .iter()
         .find(|e| format!("{e:?}") == r.top_face_key)
         .map(|e| e.face())
         .unwrap_or(crate::types::Face::Happy);
-    let sprite = report::resolve_sprite(&costume, face);
+    let sprite = report::resolve_sprite(costume, face);
     let mut te = crate::render::text::TextEngine::new();
     let pm = report::draw_pixmap(&r, sprite, &mut te)?;
     Some((r, pm))

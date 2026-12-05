@@ -444,8 +444,8 @@ fn ctx_now() -> Ctx {
     let music_pct = cfg.tts.music_pct();
     let muted = cfg.tts.muted;
     Ctx {
-        costume: cfg.costume,
-        outfits: cfg.outfit,
+        costume: cfg.costume.clone(),
+        outfits: cfg.outfit.clone(),
         visible: main_hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }),
         pomo_left: pomodoro_left(),
         roast_block: super::roast::blocked(),

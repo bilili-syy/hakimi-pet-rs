@@ -531,7 +531,7 @@ fn create_inner(page: u8) -> windows::core::Result<()> {
             ctls: Vec::new(),
             frames: Vec::new(),
             page: 0,
-            orig: cfg.clone(),
+            orig: (*cfg).clone(),
             orig_autostart: super::sys::is_autostart(),
             preset: 0,
             test_gen: 0,
@@ -1163,7 +1163,7 @@ impl Dlg {
     // ---------------- 备忘录页
     /// 从控件读回配置（在打开时的副本上改，未知字段都还在）。校验失败返回 (页, 提示)
     fn collect(&self) -> Result<(Config, bool), (u8, String)> {
-        let mut c = config::get();
+        let mut c = (*config::get()).clone();
         // 别人（菜单开关、换装）在设置窗口开着时改的字段以文件为准；设置窗口只覆盖自己管的字段
         let p = &PRESETS[self.preset];
         c.provider = p.provider.into();
@@ -1303,7 +1303,8 @@ const FW: f32 = W - FX - 18.0;
 
 /// 外部（右键音量菜单、迷你音量浮窗、Ctrl+滚轮、聊天口令）改了音量时，若设置窗口开着则同步刷新其控件与基准
 pub fn sync_external_volume() {
-    let tts = config::get().tts;
+    let cfg = config::get();
+    let tts = &cfg.tts;
     with(|d| {
         d.orig.tts.volume = tts.volume;
         d.orig.tts.music_volume = tts.music_volume;
@@ -1441,7 +1442,7 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             }
             let a = super::sys::is_autostart();
             with(|d| {
-                d.orig = c.clone();
+                d.orig = (*c).clone();
                 d.orig_autostart = a;
                 d.fill(&c, a);
             });

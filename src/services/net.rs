@@ -51,8 +51,8 @@ fn cached_agent(proxy: &str) -> ureq::Agent {
 
 /// 为指定 URL 取复用的 Agent（跟随系统代理且访问 localhost/127.0.0.1 时自动直连）
 fn agent_for_url(url: &str) -> ureq::Agent {
-    let cfg = crate::core::config::get().proxy;
-    let cfg = cfg.trim();
+    let full = crate::core::config::get();
+    let cfg = full.proxy.trim();
     // 本机 / 局域网（Ollama 等）永远直连：代理软件转发 127.0.0.1 会转到代理自己那里去
     let proxy = if is_loopback_url(url) {
         String::new()
@@ -107,8 +107,8 @@ pub fn agent_with_proxy(setting: &str, timeout_secs: u64, url: &str) -> ureq::Ag
 
 /// 现在该用的代理地址（"" = 直连）
 pub fn current_proxy() -> String {
-    let cfg = crate::core::config::get().proxy;
-    let cfg = cfg.trim();
+    let full = crate::core::config::get();
+    let cfg = full.proxy.trim();
     if !cfg.is_empty() {
         return normalize(cfg).unwrap_or_default();
     }

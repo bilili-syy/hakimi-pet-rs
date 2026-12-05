@@ -9,8 +9,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -369,11 +369,13 @@ pub fn parse(text: &str) -> Config {
     merge(&v)
 }
 
-static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
+static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
-/// 当前配置（克隆一份）
-pub fn get() -> Config {
-    if let Some(c) = CONFIG.read().unwrap_or_else(|e| e.into_inner()).as_ref() { return c.clone(); }
+/// 当前配置的共享只读快照（O(1) 原子引用计数，不克隆整份 Config）
+pub fn get() -> Arc<Config> {
+    if let Some(c) = CONFIG.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Arc::clone(c);
+    }
     reload()
 }
 
@@ -456,41 +458,43 @@ fn protect_backup_text(raw: &str) -> (String, bool) {
     super::secret::protect_raw_json_api_keys(raw)
 }
 
-/// 从文件重新读取（缺字段用默认值），写回完整模板，返回新配置
-pub fn reload() -> Config {
+/// 从文件重新读取（缺字段用默认值），写回完整模板，返回新配置快照
+pub fn reload() -> Arc<Config> {
     let mut guard = CONFIG.write().unwrap_or_else(|e| e.into_inner());
-    let c = load_from_disk();
-    *guard = Some(c.clone());
+    let c = Arc::new(load_from_disk());
+    *guard = Some(Arc::clone(&c));
     c
 }
 
-/// 改一个设置并写回文件（菜单开关用）
-pub fn update(f: impl FnOnce(&mut Config)) -> Config {
+/// 改一个设置并写回文件（菜单开关用），写入后整体替换共享快照
+pub fn update(f: impl FnOnce(&mut Config)) -> Arc<Config> {
     let mut guard = CONFIG.write().unwrap_or_else(|e| e.into_inner());
     let mut c = match guard.as_ref() {
-        Some(c) => c.clone(),
+        Some(c) => (**c).clone(),
         None => load_from_disk(),
     };
     f(&mut c);
     sanitize(&mut c);
     write(&c);
     publish(&c);
-    *guard = Some(c.clone());
-    c
+    let arc = Arc::new(c);
+    *guard = Some(Arc::clone(&arc));
+    arc
 }
 
 /// 仅更新内存态配置（滑块高频拖动时实时生效，松手后再调 [`flush`] 一次性落盘）
-pub fn update_in_memory(f: impl FnOnce(&mut Config)) -> Config {
+pub fn update_in_memory(f: impl FnOnce(&mut Config)) -> Arc<Config> {
     let mut guard = CONFIG.write().unwrap_or_else(|e| e.into_inner());
     let mut c = match guard.as_ref() {
-        Some(c) => c.clone(),
+        Some(c) => (**c).clone(),
         None => load_from_disk(),
     };
     f(&mut c);
     sanitize(&mut c);
     publish(&c);
-    *guard = Some(c.clone());
-    c
+    let arc = Arc::new(c);
+    *guard = Some(Arc::clone(&arc));
+    arc
 }
 
 /// 把当前内存配置原子落盘（配合 [`update_in_memory`] 使用）
@@ -506,7 +510,7 @@ pub fn replace(mut c: Config) -> bool {
     let mut guard = CONFIG.write().unwrap_or_else(|e| e.into_inner());
     let ok = write(&c);
     publish(&c);
-    *guard = Some(c);
+    *guard = Some(Arc::new(c));
     ok
 }
 

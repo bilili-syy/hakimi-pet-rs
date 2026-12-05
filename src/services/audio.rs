@@ -146,7 +146,8 @@ pub fn set_volumes(voice: f32, music: f32) {
 
 /// 按当前内存配置同步正在播放的语音与音乐音量
 pub fn apply_config_volume() {
-    let t = crate::core::config::get().tts;
+    let cfg = crate::core::config::get();
+    let t = &cfg.tts;
     set_volumes(t.voice_vol(), t.music_vol());
 }
 

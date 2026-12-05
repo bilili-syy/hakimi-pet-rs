@@ -88,7 +88,7 @@ impl Behavior {
                         self.stop_voice();
                         self.cv_disable_tts();
                     }
-                    (cfg.costume, cfg.outfit)
+                    (cfg.costume.clone(), cfg.outfit.clone())
                 } else {
                     (self.costume.clone(), self.outfits.clone())
                 };
