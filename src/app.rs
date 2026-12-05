@@ -34,5 +34,8 @@ impl Handler for App {
         if changed { Some(self.renderer.frame()) } else { None }
     }
 
-    fn quit(&mut self) { self.behavior.quit() }
+    fn quit(&mut self) {
+        self.behavior.quit();
+        crate::core::log::flush_dedup();
+    }
 }
