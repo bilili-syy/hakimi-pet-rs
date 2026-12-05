@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SetFocus,
+    GetFocus, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -345,6 +345,7 @@ pub fn shutdown(hwnd: HWND) {
     HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
     *LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+        // SAFETY: hwnd 为注册热键时的主窗口句柄，按原 HOTKEY_ID 注销热键。
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
         }
@@ -358,21 +359,25 @@ pub fn dialog_message(msg: &MSG) -> bool {
         return false;
     }
     let dlg = HWND(h as *mut _);
+    if !super::win::is_window(dlg) {
+        return false;
+    }
+    // SAFETY: dlg 已通过 is_window 校验为有效确认框句柄，msg 来自主消息循环的有效引用。
     unsafe {
-        if !IsWindow(Some(dlg)).as_bool() || (msg.hwnd != dlg && !IsChild(dlg, msg.hwnd).as_bool()) {
+        if msg.hwnd != dlg && !IsChild(dlg, msg.hwnd).as_bool() {
             return false;
         }
         // BS_OWNERDRAW 按钮下显式支持回车（焦点在「算了」上触发取消，否则默认触发「给她看」）与 Esc
         if msg.message == WM_KEYDOWN {
             if msg.wParam.0 == VK_ESCAPE.0 as usize {
-                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(ID_NO), LPARAM(0));
+                super::win::post_message(dlg, WM_COMMAND, ID_NO, 0);
                 return true;
             }
             if msg.wParam.0 == VK_RETURN.0 as usize {
                 let focus = GetFocus();
                 let no_btn = GetDlgItem(Some(dlg), ID_NO as i32).unwrap_or_default();
                 let cmd = if !no_btn.is_invalid() && focus == no_btn { ID_NO } else { ID_OK };
-                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                super::win::post_message(dlg, WM_COMMAND, cmd, 0);
                 return true;
             }
         }
@@ -411,14 +416,19 @@ fn own(h: HWND) -> bool {
 
 fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 128];
+    // SAFETY: buf 为栈上 128 长度 UTF-16 数组，GetClassNameW 写入不超过缓冲区长度的字符。
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 /// 能拿来看的窗口：可见、没最小化、没被藏、不是自己/桌面/任务栏/工具窗口，有标题、够大
 fn candidate(h: HWND) -> bool {
+    if h.0.is_null() || !super::win::is_window_visible(h) || own(h) {
+        return false;
+    }
+    // SAFETY: h 为非空可见窗口句柄；cloaked 为栈上 4 字节 u32 变量，与 DWMWA_CLOAKED 大小匹配。
     unsafe {
-        if h.0.is_null() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || own(h) {
+        if IsIconic(h).as_bool() {
             return false;
         }
         let mut cloaked: u32 = 0;
@@ -439,6 +449,7 @@ fn candidate(h: HWND) -> bool {
 
 /// 前台窗口；前台是她自己（点了她的菜单）就按 Z 序往下找第一个像样的
 fn target_window() -> Option<HWND> {
+    // SAFETY: 仅调用只读 Win32 窗口枚举 API 按 Z 序遍历顶层窗口句柄。
     unsafe {
         let fg = GetForegroundWindow();
         if candidate(fg) {
@@ -456,6 +467,7 @@ fn target_window() -> Option<HWND> {
 }
 
 fn frame(h: HWND) -> Option<RECT> {
+    // SAFETY: r 为栈上可写 RECT，字节大小参数与 size_of::<RECT>() 严格一致。
     unsafe {
         let mut r = RECT::default();
         if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_ok()
@@ -470,6 +482,8 @@ fn frame(h: HWND) -> Option<RECT> {
 
 /// 从屏幕上拷这个窗口那块（截图前后临时给自身可见窗口挂 WDA_EXCLUDEFROMCAPTURE，保证 DWM 合成桌面里不含桌宠/聊天框/道具）。返回 RGBA
 fn capture(h: HWND, flush_closed: bool) -> Option<(Vec<u8>, u32, u32)> {
+    // SAFETY: 截图前后配对设置并恢复自身窗口显示亲和性；DIBSection 返回非空 bits 时其有效字节数严格等于 byte_len（w * hgt * 4），
+    // 且在 GdiFlush 之后读取像素；所有 DC 与位图句柄均在返回前释放。
     unsafe {
         let r = frame(h)?;
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -567,6 +581,7 @@ const SUBTITLE_NOTE: &str = "只发给你当前设置的聊天模型，截图留
 const FOOT_HINT: &str = "回车发送 · Esc 算了";
 
 fn window_title(h: HWND) -> String {
+    // SAFETY: buf 长度为 n + 1，足以容纳窗口标题及结尾 NUL，GetWindowTextW 不会越界。
     unsafe {
         let n = GetWindowTextLengthW(h).max(0) as usize;
         if n == 0 {
@@ -579,6 +594,7 @@ fn window_title(h: HWND) -> String {
 }
 
 fn dpi_for(hwnd: HWND) -> u32 {
+    // SAFETY: GetDpiForWindow / GetDpiForSystem 均为无副作用只读查询。
     let d = unsafe {
         let wd = if !hwnd.is_invalid() { GetDpiForWindow(hwnd) } else { 0 };
         if wd > 0 { wd } else { GetDpiForSystem() }
@@ -595,9 +611,7 @@ fn thumb_size(w: i32, h: i32, s: f32) -> (i32, i32) {
 pub fn close_existing() -> bool {
     let old = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.dlg);
     if let Some(h) = old {
-        unsafe {
-            let _ = DestroyWindow(h);
-        }
+        super::win::destroy_window(h);
         true
     } else {
         false
@@ -606,30 +620,34 @@ pub fn close_existing() -> bool {
 
 unsafe fn make_roast_fonts(s: f32) -> (HFONT, HFONT, HFONT) {
     let (body_face, bold_face) = super::settings::ui_faces();
-    let mk_font = |size: f32, weight: i32| unsafe {
+    let mk_font = |size: f32, weight: i32| {
         let face_name = if weight >= FW_BOLD.0 as i32 { bold_face } else { body_face };
         let fw = super::sys::wide(face_name);
-        CreateFontW(
-            -(size * s).round() as i32,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            PCWSTR(fw.as_ptr()),
-        )
+        // SAFETY: fw 为以 NUL 结尾的 UTF-16 字体名缓冲区，在 CreateFontW 调用期间有效。
+        unsafe {
+            CreateFontW(
+                -(size * s).round() as i32,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FF_DONTCARE.0 as u32,
+                PCWSTR(fw.as_ptr()),
+            )
+        }
     };
     (mk_font(13.0, FW_NORMAL.0 as i32), mk_font(18.0, FW_BOLD.0 as i32), mk_font(14.0, FW_BOLD.0 as i32))
 }
 
 fn fill_solid(hdc: HDC, rc: RECT, c: COLORREF) {
+    // SAFETY: hdc 为有效绘图 DC，临时创建的纯色画刷在 FillRect 完成后立即释放。
     unsafe {
         let b = CreateSolidBrush(c);
         FillRect(hdc, &rc, b);
@@ -654,6 +672,8 @@ fn show_confirm(target: HWND, png: Vec<u8>, bgra: Vec<u8>, w: i32, h: i32) {
     let cw = card_w + 2 * pad;
     let ch = pad + head_h + px(10.0) + card_h + px(14.0) + foot_h;
     let win_title = window_title(target);
+    // SAFETY: 在 UI 线程中注册并创建看屏吐槽确认对话框及其子按钮，栈上 RECT/MONITORINFO 均按结构体大小初始化，
+    // 字体与图标句柄交由 PENDING 托管并在 WM_NCDESTROY 时释放。
     unsafe {
         let Ok(hinst) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else { return };
         let wc = WNDCLASSEXW {
@@ -713,15 +733,18 @@ fn show_confirm(target: HWND, png: Vec<u8>, bgra: Vec<u8>, w: i32, h: i32) {
             btn_bold,
             icon,
         });
-        let _ = ShowWindow(dlg, SW_SHOW);
+        super::win::show_window(dlg, SW_SHOW);
         let _ = SetForegroundWindow(dlg);
         if let Ok(b) = ok {
-            let _ = SetFocus(Some(b));
+            super::win::set_focus(b);
         }
     }
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 由 Win32 消息循环在 UI 线程调用，hwnd 为本模块创建的有效确认框；
+    // WM_DRAWITEM/WM_DPICHANGED 中的结构体指针由 Win32 保证有效，WM_PAINT 成对调用 BeginPaint/EndPaint
+    // 且 bgra 长度等于 p.w * p.h * 4，所有 GDI 字体与图标资源在替换或 WM_NCDESTROY 时释放。
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),

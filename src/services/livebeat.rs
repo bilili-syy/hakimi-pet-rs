@@ -29,14 +29,20 @@ fn run(feed: LiveFeed) {
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.0 {
-                unsafe { CoUninitialize() };
+                // SAFETY: 仅在当前线程 CoInitializeEx 成功时配对调用 CoUninitialize，且 _com 晚于 meter 析构。
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
 
     // 先声明 _com，保证局部变量析构时 meter 先释放、最后再 CoUninitialize
-    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+    // SAFETY: 在独立后台线程初始化 MTA COM，结果交由 ComGuard 配对反初始化。
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let _com = ComGuard(com_ok);
     let open = || -> Option<IAudioMeterInformation> {
+        // SAFETY: 当前线程已完成 COM 初始化，通过 WASAPI 枚举默认音频渲染端点并激活只读峰值电平接口。
         unsafe {
             (|| -> windows::core::Result<IAudioMeterInformation> {
                 let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -57,7 +63,9 @@ fn run(feed: LiveFeed) {
     let mut last_report = begin;
     let mut fails = 0u32;
     while !feed.stopped() {
-        let peak = match unsafe { meter.GetPeakValue() } {
+        // SAFETY: meter 为当前线程有效的 IAudioMeterInformation COM 接口指针。
+        let peak_res = unsafe { meter.GetPeakValue() };
+        let peak = match peak_res {
             Ok(v) => {
                 fails = 0;
                 v

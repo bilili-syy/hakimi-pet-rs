@@ -170,6 +170,7 @@ unsafe fn draw_txt(hdc: HDC, r: [f32; 4], s: f32, text: &str, color: u32, flags:
         bottom: ((r[1] + r[3]) * s).round() as i32,
     };
     let w = wide(text);
+    // SAFETY: 调用方保证 `hdc` 为有效的 GDI 绘制上下文，`rc` 与临时 UTF-16 切片在调用期间存活。
     unsafe {
         SetTextColor(hdc, cref(color));
         DrawTextW(hdc, &mut w.clone()[..w.len() - 1], &mut rc, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -177,11 +178,11 @@ unsafe fn draw_txt(hdc: HDC, r: [f32; 4], s: f32, text: &str, color: u32, flags:
 }
 
 pub(super) unsafe fn paint(hwnd: HWND) {
+    // SAFETY: 仅在 `WM_PAINT` 中调用；`BeginPaint`/`EndPaint` 成对匹配，兼容 DC/位图/画笔均在本函数内恢复旧对象后释放，字体句柄在重绘期间保持有效。
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
+        let rc = win::client_rect(hwnd);
         let (w, h) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
 
         let mem_dc = CreateCompatibleDC(Some(hdc));

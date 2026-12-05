@@ -16,12 +16,16 @@ pub const SHORT_MS: u32 = 40;
 const ACCESS: u32 = 0x1F_0003;
 
 pub fn init() {
+    // SAFETY: 创建匿名高精度可等待定时器对象，无外部指针借用需求。
     let h = unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ACCESS) };
     match h {
         Ok(h) if !h.is_invalid() => {
             let prev = TIMER.swap(h.0 as isize, Ordering::AcqRel);
             if prev != 0 {
-                unsafe { let _ = CloseHandle(HANDLE(prev as *mut _)); }
+                // SAFETY: prev 为此前创建并经原子 swap 独占移出的定时器句柄，仅关闭一次。
+                unsafe {
+                    let _ = CloseHandle(HANDLE(prev as *mut _));
+                }
             }
         }
         _ => crate::core::log::log("high-res timer unavailable, using SetTimer"),
@@ -31,6 +35,7 @@ pub fn init() {
 pub fn close() {
     let prev = TIMER.swap(0, Ordering::AcqRel);
     if prev != 0 {
+        // SAFETY: prev 已通过原子 swap(0) 独占移出所有权，取消并关闭该定时器句柄一次。
         unsafe {
             let h = HANDLE(prev as *mut _);
             let _ = CancelWaitableTimer(h);
@@ -56,6 +61,7 @@ pub fn cancel() {
 /// 和 SetTimer 同时调：短间隔挂高精度定时器，长间隔把它取消
 pub fn arm(ms: u32) {
     let Some(h) = handle() else { return };
+    // SAFETY: h 由 CreateWaitableTimerExW 创建且在 UI 线程 close() 前有效，due 为栈上有效 i64 引用且不传回调。
     unsafe {
         if ms < SHORT_MS {
             // 负数 = 相对时间，单位 100ns

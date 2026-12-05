@@ -1,6 +1,8 @@
 // 哈基米桌宠 · Rust 版 —— 入口
 // 模块结构见 docs/ARCHITECTURE.md；跨模块类型在 types.rs
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod app;
 mod assets;

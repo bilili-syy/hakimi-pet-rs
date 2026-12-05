@@ -6,7 +6,7 @@ use crate::types::{AppEvent, SenseEv};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 
 const STEP_MS: u64 = 100;
 /// 打字：最近 20 秒（200 格）里至少 35% 的格子在敲键盘
@@ -157,6 +157,7 @@ pub fn maybe_poll(now: u64, pet: HWND, evs: &mut Vec<AppEvent>) {
         s.step(&p, &mut out);
         if now >= s.next_slow {
             s.next_slow = now + 2000;
+            // SAFETY: pet 为当前有效桌宠主窗口句柄，在 UI 线程调用 fullscreen_now 查询前台全屏状态。
             let fs = unsafe { super::power::fullscreen_now(now, pet) };
             let peak = f32::from_bits(PEAK.load(Ordering::Relaxed));
             let music = PLAYER.load(Ordering::Relaxed) && peak > 0.02 && !crate::services::audio::is_playing();
@@ -181,16 +182,17 @@ pub fn maybe_poll(now: u64, pet: HWND, evs: &mut Vec<AppEvent>) {
 fn probe(now: u64) -> Probe {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut p = Probe { now, input_tick: 0, idle_sec: 0, cursor: (0, 0) };
+    // SAFETY: lii 为栈上初始化且 cbSize 正确的 LASTINPUTINFO，GetTickCount 无前置条件。
     unsafe {
         let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         if GetLastInputInfo(&mut lii).as_bool() {
             p.input_tick = lii.dwTime;
             p.idle_sec = GetTickCount().wrapping_sub(lii.dwTime) / 1000;
         }
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_ok() { p.cursor = (pt.x, pt.y); }
+    }
+    if let Some(pt) = super::win::cursor_pos() {
+        p.cursor = (pt.x, pt.y);
     }
     p
 }
@@ -202,46 +204,49 @@ const PLAYERS: [&str; 12] = [
 
 /// 后台线程：峰值电平 + 播放器在不在（只在检测到播放器时才激活 COM 电平表，平时不打扰 audiosrv）
 fn start_meter() {
-    let _ = std::thread::Builder::new().name("sense-meter".into()).spawn(|| unsafe {
-        use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
-        use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
-        use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let open_meter = || -> Option<IAudioMeterInformation> {
-            (|| -> windows::core::Result<IAudioMeterInformation> {
-                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                dev.Activate(CLSCTX_ALL, None)
-            })()
-            .ok()
-        };
-        let mut meter: Option<IAudioMeterInformation> = None;
-        let mut tick = 0u32;
-        loop {
-            if tick.is_multiple_of(5) {
-                let running = player_running();
-                PLAYER.store(running, Ordering::Relaxed);
-                if running {
-                    // 换了输出设备（插耳机）或刚检测到播放器时刷新电平表
-                    meter = open_meter();
-                } else {
-                    meter = None;
-                }
-            }
-            tick = tick.wrapping_add(1);
-            let peak = if PLAYER.load(Ordering::Relaxed) {
-                match meter.as_ref().and_then(|m| m.GetPeakValue().ok()) {
-                    Some(v) => v,
-                    None => {
+    let _ = std::thread::Builder::new().name("sense-meter".into()).spawn(|| {
+        // SAFETY: 独立后台线程初始化 MTA COM 后访问 WASAPI 默认输出设备峰值电平表并轮询进程列表。
+        unsafe {
+            use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+            use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+            use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let open_meter = || -> Option<IAudioMeterInformation> {
+                (|| -> windows::core::Result<IAudioMeterInformation> {
+                    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    dev.Activate(CLSCTX_ALL, None)
+                })()
+                .ok()
+            };
+            let mut meter: Option<IAudioMeterInformation> = None;
+            let mut tick = 0u32;
+            loop {
+                if tick.is_multiple_of(5) {
+                    let running = player_running();
+                    PLAYER.store(running, Ordering::Relaxed);
+                    if running {
+                        // 换了输出设备（插耳机）或刚检测到播放器时刷新电平表
                         meter = open_meter();
-                        meter.as_ref().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0)
+                    } else {
+                        meter = None;
                     }
                 }
-            } else {
-                0.0
-            };
-            PEAK.store(peak.to_bits(), Ordering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_secs(2));
+                tick = tick.wrapping_add(1);
+                let peak = if PLAYER.load(Ordering::Relaxed) {
+                    match meter.as_ref().and_then(|m| m.GetPeakValue().ok()) {
+                        Some(v) => v,
+                        None => {
+                            meter = open_meter();
+                            meter.as_ref().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0)
+                        }
+                    }
+                } else {
+                    0.0
+                };
+                PEAK.store(peak.to_bits(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
         }
     });
 }
@@ -263,15 +268,22 @@ fn exe_matches_player(utf16: &[u16]) -> bool {
 unsafe fn player_running() -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return false };
+    // SAFETY: CreateToolhelp32Snapshot 拍摄进程只读快照，失败时直接返回。
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let Ok(snap) = snap else { return false };
     let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let mut found = false;
-    if unsafe { Process32FirstW(snap, &mut e) }.is_ok() {
+    // SAFETY: snap 为有效工具帮助快照句柄，e 为栈上初始化且 dwSize 正确的 PROCESSENTRY32W。
+    let first_ok = unsafe { Process32FirstW(snap, &mut e) }.is_ok();
+    if first_ok {
         loop {
             if exe_matches_player(&e.szExeFile) { found = true; break; }
-            if unsafe { Process32NextW(snap, &mut e) }.is_err() { break; }
+            // SAFETY: snap 与 e 在枚举循环期间持续有效。
+            let next_ok = unsafe { Process32NextW(snap, &mut e) }.is_ok();
+            if !next_ok { break; }
         }
     }
+    // SAFETY: snap 由当前函数创建且仅在此处关闭一次。
     let _ = unsafe { CloseHandle(snap) };
     found
 }

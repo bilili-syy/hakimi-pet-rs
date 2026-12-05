@@ -99,11 +99,9 @@ impl Dlg {
         }
         let mode = mode_at(combo_sel(self.c(ID_MODE)));
         let sovits = mode == "sovits";
-        unsafe {
-            if self.page == 2 {
-                let _ = ShowWindow(self.c(ID_VOICE), if sovits { SW_HIDE } else { SW_SHOW });
-                let _ = ShowWindow(self.c(ID_SOVITS_URL), if sovits { SW_SHOW } else { SW_HIDE });
-            }
+        if self.page == 2 {
+            win::show_window(self.c(ID_VOICE), if sovits { SW_HIDE } else { SW_SHOW });
+            win::show_window(self.c(ID_SOVITS_URL), if sovits { SW_SHOW } else { SW_HIDE });
         }
         set_text(self.c(ID_VOICE_LABEL), if sovits { "本机地址" } else { "预置音色" });
         enable(self.c(ID_SOVITS_URL), on && sovits);

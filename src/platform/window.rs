@@ -12,6 +12,7 @@ pub(super) struct Dib {
 
 impl Drop for Dib {
     fn drop(&mut self) {
+        // SAFETY: dc/bmp/old 由 create_dib 配对创建，仅在 Drop 时恢复旧位图并释放一次。
         unsafe {
             SelectObject(self.dc, self.old);
             let _ = DeleteObject(HGDIOBJ(self.bmp.0));
@@ -21,6 +22,7 @@ impl Drop for Dib {
 }
 
 pub(in crate::platform) fn work_area_of(hwnd: HWND) -> RECT {
+    // SAFETY: mi 为栈上初始化且 cbSize 正确的 MONITORINFO，只读查询窗口所在显示器工作区。
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -33,6 +35,7 @@ pub(in crate::platform) fn work_area_of(hwnd: HWND) -> RECT {
 }
 
 pub(in crate::platform) fn work_area_at(pt: POINT, flag: windows::Win32::Graphics::Gdi::MONITOR_FROM_FLAGS) -> RECT {
+    // SAFETY: mi 为栈上初始化且 cbSize 正确的 MONITORINFO，只读查询指定坐标所在显示器工作区。
     unsafe {
         let mon = MonitorFromPoint(pt, flag);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -57,13 +60,11 @@ impl Plat {
     }
 
     pub(super) fn is_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        win::is_window_visible(self.hwnd)
     }
 
     pub(super) fn set_visible(&mut self, on: bool) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
+        win::show_window(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
         if on {
             self.shown_once = true;
             self.next_frame = now_ms();
@@ -93,9 +94,7 @@ impl Plat {
         self.x = x;
         self.y = y;
         self.update_headroom();
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        win::set_window_pos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         self.layout_chat();
         volume::follow_pet();
         quick_panel::follow_pet();
@@ -107,8 +106,7 @@ impl Plat {
         self.hop = None;
         self.perch = None;
         // 多屏时优先来到鼠标当前所在的屏幕，真正做到「叫她过来找我」
-        let mut pt = POINT::default();
-        let wa = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        let wa = if let Some(pt) = win::cursor_pos() {
             work_area_at(pt, MONITOR_DEFAULTTONEAREST)
         } else {
             self.work_area()
@@ -148,6 +146,7 @@ impl Plat {
             self.dib = create_dib(fw, fh);
         }
         let Some(dib) = &self.dib else { return };
+        // SAFETY: 已校验 f.bgra.len() >= need 且 dib 缓冲大小为 fw*fh*4 字节，与 f.bgra 内存不重叠。
         unsafe {
             std::ptr::copy_nonoverlapping(f.bgra.as_ptr(), dib.bits, need);
         }
@@ -174,6 +173,7 @@ impl Plat {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // SAFETY: dst/size/src/blend 均为当前栈帧有效引用，dib.dc 为有效 32 位 BGRA DIB 内存 DC。
         let r = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
@@ -211,6 +211,7 @@ impl Plat {
 }
 
 pub(super) fn create_dib(w: i32, h: i32) -> Option<Dib> {
+    // SAFETY: 在 UI 线程创建兼容内存 DC 与 32 位自上而下 DIB Section，任一失败路径均对称释放已建 GDI 资源。
     unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
@@ -244,6 +245,7 @@ pub(super) fn create_dib(w: i32, h: i32) -> Option<Dib> {
 }
 
 pub(super) fn create_main_window() -> Option<HWND> {
+    // SAFETY: 在 UI 线程注册窗口类、创建主分层窗口并开启文件拖放，所有字符串与回调指针均为静态有效。
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let wc = WNDCLASSEXW {

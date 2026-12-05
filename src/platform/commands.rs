@@ -218,7 +218,7 @@ pub(super) fn after(a: MenuAction) {
         // 清空记忆：推迟到 pump() 外弹模态确认框，避免在 PUMPING=true 期间阻塞事件队列
         MenuAction::Mind(crate::types::MindAct::ClearAsk) => {
             if let Some(h) = main_hwnd() {
-                unsafe { let _ = PostMessageW(Some(h), WM_APP_CLEAR_MIND, WPARAM(0), LPARAM(0)); }
+                win::post_message(h, WM_APP_CLEAR_MIND, 0, 0);
             }
         }
         // 「🎭 角色」→「打开皮肤文件夹」（不存在先建）
@@ -226,7 +226,7 @@ pub(super) fn after(a: MenuAction) {
         // 「🎭 角色」→「导入角色包 (.zip)…」：推迟到 pump() 外弹系统文件选择框
         MenuAction::Costume(c) if c == crate::core::skin::MENU_IMPORT => {
             if let Some(h) = main_hwnd() {
-                unsafe { let _ = PostMessageW(Some(h), WM_APP_IMPORT_SKIN, WPARAM(0), LPARAM(0)); }
+                win::post_message(h, WM_APP_IMPORT_SKIN, 0, 0);
             }
         }
         _ => {}
@@ -254,9 +254,7 @@ pub(crate) fn trigger_update_check(manual: bool) {
             .unwrap_or_else(|e| e.into_inner())
             .push_back((true, Ok(crate::services::update::UpdateCheck { info, newer: true })));
         if let Some(h) = main_hwnd() {
-            unsafe {
-                let _ = PostMessageW(Some(h), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-            }
+            win::post_message(h, WM_APP_UPDATE, 0, 0);
         }
         return;
     }
@@ -268,9 +266,7 @@ pub(crate) fn trigger_update_check(manual: bool) {
         UPDATE_CHECKING.store(false, Ordering::Release);
         UPDATE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back((manual, res));
         if let Some(h) = main_hwnd() {
-            unsafe {
-                let _ = PostMessageW(Some(h), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-            }
+            win::post_message(h, WM_APP_UPDATE, 0, 0);
         }
     });
     if spawned.is_err() {
@@ -298,6 +294,7 @@ pub(super) fn on_update_results() {
                     body.push_str("\n\n是否现在打开 GitHub Releases 下载最新版？");
                     let title = sys::wide("哈基米桌宠 · 发现新版本");
                     let msg = sys::wide(&body);
+                    // SAFETY: msg 与 title 均为 NUL 结尾的 UTF-16 缓冲区，在 MessageBoxW 阻塞返回前持续存活。
                     let r = unsafe {
                         MessageBoxW(
                             owner,
@@ -316,6 +313,7 @@ pub(super) fn on_update_results() {
                     let body = format!("当前 v{cur} 已经是最新版本啦（GitHub 最新：{}）。", chk.info.tag);
                     let title = sys::wide("哈基米桌宠 · 检查更新");
                     let msg = sys::wide(&body);
+                    // SAFETY: msg 与 title 均为 NUL 结尾的 UTF-16 缓冲区，在 MessageBoxW 阻塞返回前持续存活。
                     unsafe {
                         let _ = MessageBoxW(
                             owner,
@@ -331,6 +329,7 @@ pub(super) fn on_update_results() {
                     let body = format!("检查更新失败：{e}\n\n是否直接打开 GitHub Releases 页面手动查看？");
                     let title = sys::wide("哈基米桌宠 · 检查更新");
                     let msg = sys::wide(&body);
+                    // SAFETY: msg 与 title 均为 NUL 结尾的 UTF-16 缓冲区，在 MessageBoxW 阻塞返回前持续存活。
                     let r = unsafe {
                         MessageBoxW(
                             owner,
@@ -356,6 +355,7 @@ pub(super) fn pick_skin_zip(owner: Option<HWND>) -> Option<std::path::PathBuf> {
             return Some(std::path::PathBuf::from(t));
         }
     }
+    // SAFETY: UI 线程已通过 CoInitializeEx 初始化 STA COM；过滤器数组在调用期间存活，GetDisplayName 返回的 PWSTR 立即经 CoTaskMemFree 释放。
     unsafe {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
         use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;

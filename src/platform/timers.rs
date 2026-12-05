@@ -24,7 +24,7 @@ impl LocalTime {
     }
     #[cfg(windows)]
     pub fn now() -> Self {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let t = super::win::local_time();
         Self { year: t.wYear, month: t.wMonth, day: t.wDay, dow: t.wDayOfWeek, hour: t.wHour, minute: t.wMinute }
     }
 }

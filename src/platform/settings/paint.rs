@@ -2,10 +2,13 @@
 use super::*;
 
 pub(super) fn ctl_color(hdc: HDC, ctl: HWND) -> LRESULT {
+    // SAFETY: `ctl` 由 Win32 `WM_CTLCOLOR*` 消息传入，指向当前子控件句柄。
     let id = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(ctl) };
     // 输入框（含禁用/只读时走 CTLCOLORSTATIC 的情况）：白底，禁用时奶油底配灰字
     if is_edit(ctl) {
+        // SAFETY: `ctl` 为当前子控件句柄，`IsWindowEnabled` 仅查询启用状态。
         let on = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(ctl).as_bool() };
+        // SAFETY: `hdc` 由 Win32 `WM_CTLCOLOR*` 提供，在本次消息处理期间有效。
         unsafe {
             SetTextColor(hdc, if on { TEXT } else { GREY });
             SetBkColor(hdc, if on { FIELD } else { BG });
@@ -28,6 +31,7 @@ pub(super) fn ctl_color(hdc: HDC, ctl: HWND) -> LRESULT {
         _ if (ID_HINT0..ID_HINT0 + 100).contains(&id) => GREY,
         _ => TEXT,
     };
+    // SAFETY: `hdc` 由 Win32 `WM_CTLCOLOR*` 提供，在本次消息处理期间有效。
     unsafe {
         SetTextColor(hdc, color);
         SetBkColor(hdc, BG);
@@ -48,6 +52,7 @@ pub(crate) fn ui_faces() -> (&'static str, &'static str) {
 /// 系统里有没有这个字体（建一个看 GDI 实际给的是不是它）
 pub(super) fn font_installed(name: &str) -> bool {
     use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetTextFaceW, SelectObject};
+    // SAFETY: 临时内存 DC 与测试字体均在本作用域创建，读取字体名后恢复原对象并成对释放，`buf` 为栈上可写缓冲区。
     unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
@@ -67,6 +72,7 @@ pub(super) fn font_installed(name: &str) -> bool {
 
 pub(super) fn is_edit(h: HWND) -> bool {
     let mut buf = [0u16; 16];
+    // SAFETY: `buf` 为栈上可写 UTF-16 缓冲区，`GetClassNameW` 写入长度受 `buf.len()` 限制。
     let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(h, &mut buf) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case("Edit")
 }
@@ -75,6 +81,7 @@ pub(super) fn is_edit(h: HWND) -> bool {
 pub(crate) fn style_caption(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
     for (attr, c) in [(35, SIDE), (36, TEXT), (34, LINE)] {
+        // SAFETY: `&c` 指向 4 字节 `COLORREF` 值，与传入的 `cbattribute = 4` 一致。
         unsafe {
             let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(attr), &c as *const COLORREF as *const _, 4);
         }
@@ -132,6 +139,7 @@ pub(crate) fn aa_round(hdc: HDC, rc: RECT, radius: f32, bg: COLORREF, fill: COLO
         },
         ..Default::default()
     };
+    // SAFETY: `bgra` 长度为 `w * h * 4` 字节，与 32 位 `bi` 尺寸匹配并在 `SetDIBitsToDevice` 调用期间存活。
     unsafe {
         SetDIBitsToDevice(hdc, rc.left, rc.top, w, h, 0, 0, 0, h, bgra.as_ptr() as *const _, &bi, DIB_RGB_COLORS);
     }
@@ -147,6 +155,7 @@ pub(super) fn fill(hdc: HDC, rc: RECT, c: COLORREF) {
     } else {
         0
     };
+    // SAFETY: `hdc` 为当前绘制上下文；缓存画刷在窗口销毁前有效，临时画刷在 `FillRect` 后立即释放。
     unsafe {
         if cached != 0 {
             windows::Win32::Graphics::Gdi::FillRect(hdc, &rc, HBRUSH(cached as *mut _));
@@ -160,10 +169,7 @@ pub(super) fn fill(hdc: HDC, rc: RECT, c: COLORREF) {
 
 /// 背景：内容区奶油底、左侧导航栏、底部分隔线、每个输入框的圆角外框
 pub(super) fn paint_bg(hwnd: HWND, hdc: HDC) {
-    let mut cr = RECT::default();
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
-    }
+    let cr = win::client_rect(hwnd);
     let (scale, frames, page) = DLG.with(|c| match c.try_borrow() {
         Ok(g) => g.as_ref().map(|d| (d.scale, d.frames.iter().map(|f| (f.0, f.1, f.2)).collect::<Vec<_>>(), d.page)),
         Err(_) => None,
@@ -176,12 +182,14 @@ pub(super) fn paint_bg(hwnd: HWND, hdc: HDC) {
     fill(hdc, RECT { left: side, right: side + px(1.0).max(1), ..cr }, LINE);
     let fy = px(FOOT_Y);
     fill(hdc, RECT { left: side + px(16.0), top: fy, right: cr.right - px(16.0), bottom: fy + px(1.0).max(1) }, LINE);
+    // SAFETY: `GetFocus` 无参数，返回当前线程拥有焦点的窗口句柄。
     let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
     for (r, h, p) in frames {
-        if (p != 0 && p != page) || unsafe { !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() } {
+        if (p != 0 && p != page) || !win::is_window_visible(h) {
             continue;
         }
         let rc = RECT { left: px(r[0]), top: px(r[1]), right: px(r[0] + r[2]), bottom: px(r[1] + r[3]) };
+        // SAFETY: `h` 为设置窗口子控件句柄，`IsWindowEnabled` 仅查询启用状态。
         let on = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() };
         let (stroke, wd) = if focus == h { (ACCENT, 1.6 * scale) } else { (LINE, 1.0 * scale) };
         aa_round(hdc, rc, 7.0 * scale, BG, if on { FIELD } else { BG }, Some((stroke, wd)));
@@ -209,6 +217,7 @@ pub(super) fn paint_bg(hwnd: HWND, hdc: HDC) {
                     },
                     ..Default::default()
                 };
+                // SAFETY: `bgra` 长度等于 `*w * *h * 4` 字节且与 32 位 `bmi` 一致，`hdc` 在 `WM_ERASEBKGND` 期间有效。
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::SetStretchBltMode(hdc, windows::Win32::Graphics::Gdi::HALFTONE);
                     let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(hdc, 0, 0, None);
@@ -250,6 +259,7 @@ pub(super) fn draw_item(di: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
             get_text(h).encode_utf16().collect()
         }
     };
+    // SAFETY: `hdc` 在 `WM_DRAWITEM` 回调期间有效；选入的字体在绘制结束后均恢复为 `old`，文字缓冲区为本函数拥有的可变 `Vec<u16>`。
     unsafe {
         SetBkMode(hdc, TRANSPARENT);
         if di.CtlType.0 == ODT_LISTBOX {

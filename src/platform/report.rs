@@ -180,6 +180,7 @@ pub fn copy_text(s: &str) -> bool {
     let normalized = s.replace("\r\n", "\n").replace('\n', "\r\n");
     let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * 2;
+    // SAFETY: 分配 byte_len 字节全局内存并拷入 NUL 结尾 UTF-16 文本；SetClipboardData 成功后所有权归系统，其余失败路径均释放句柄。
     unsafe {
         let Ok(h): Result<HGLOBAL, _> = GlobalAlloc(GMEM_MOVEABLE, byte_len) else { return false };
         let p = GlobalLock(h) as *mut u8;

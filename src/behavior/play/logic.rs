@@ -388,7 +388,7 @@ impl Play {
 pub(super) fn today_string() -> String {
     #[cfg(windows)]
     {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let t = crate::platform::win::local_time();
         format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
     }
     #[cfg(not(windows))]
@@ -400,7 +400,7 @@ pub(super) fn today_string() -> String {
 pub(super) fn local_hm() -> (u16, u16) {
     #[cfg(windows)]
     {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let t = crate::platform::win::local_time();
         (t.wHour, t.wMinute)
     }
     #[cfg(not(windows))]

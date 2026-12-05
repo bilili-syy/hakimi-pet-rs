@@ -134,6 +134,7 @@ pub fn send(ev: &ExtEvent) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
     use windows::core::PCWSTR;
     let data = encode(ev);
+    // SAFETY: WINDOW_CLASS 为静态宽串，cds 与 data 在同步 SendMessageTimeoutW 返回前存活且只读，res 为栈上可写 usize。
     unsafe {
         let Ok(w) = FindWindowW(super::sys::WINDOW_CLASS, PCWSTR::null()) else { return false };
         if w.0.is_null() {

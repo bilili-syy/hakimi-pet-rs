@@ -14,11 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LEFT, VK_RIGHT,
-    VK_SPACE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -133,34 +129,29 @@ pub fn pick_popup_pos(pet: RECT, pop: (i32, i32), wa: RECT, gap: i32) -> (i32, i
     (x, y)
 }
 
-fn dpi_scale(anchor: HWND) -> f32 {
-    let d = unsafe {
-        let wd = if !anchor.is_invalid() { GetDpiForWindow(anchor) } else { 0 };
-        if wd > 0 { wd } else { GetDpiForSystem() }
-    };
-    (if d == 0 { 96 } else { d }) as f32 / 96.0
-}
-
 unsafe fn create_fonts(s: f32) -> (HFONT, HFONT, HFONT) {
     let (body_face, bold_face) = ui_faces();
-    let mk = |size: f32, bold: bool| unsafe {
+    let mk = |size: f32, bold: bool| {
         let fw = wide(if bold { bold_face } else { body_face });
-        CreateFontW(
-            -(size * s).round() as i32,
-            0,
-            0,
-            0,
-            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            PCWSTR(fw.as_ptr()),
-        )
+        // SAFETY: fw 为以 NUL 结尾的 UTF-16 字体名缓冲区，在 CreateFontW 调用期间保持有效。
+        unsafe {
+            CreateFontW(
+                -(size * s).round() as i32,
+                0,
+                0,
+                0,
+                if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FF_DONTCARE.0 as u32,
+                PCWSTR(fw.as_ptr()),
+            )
+        }
     };
     (mk(13.0, false), mk(13.5, true), mk(11.0, false))
 }
@@ -168,6 +159,7 @@ unsafe fn create_fonts(s: f32) -> (HFONT, HFONT, HFONT) {
 unsafe fn delete_fonts(fonts: (HFONT, HFONT, HFONT)) {
     for f in [fonts.0, fonts.1, fonts.2] {
         if !f.is_invalid() {
+            // SAFETY: f 为本模块创建的非空字体句柄，且调用方保证其已不再选入任何 DC。
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(f.0));
             }
@@ -177,12 +169,13 @@ unsafe fn delete_fonts(fonts: (HFONT, HFONT, HFONT)) {
 
 fn ensure_created() -> Option<HWND> {
     if let Some(h) = POP.with(|c| c.borrow().as_ref().map(|p| p.hwnd))
-        && unsafe { IsWindow(Some(h)).as_bool() }
+        && super::win::is_window(h)
     {
         return Some(h);
     }
     let owner = super::main_hwnd().unwrap_or_default();
-    let s = dpi_scale(owner);
+    let s = super::win::dpi_scale(owner);
+    // SAFETY: 在 UI 线程中注册静态类名 HakimiVolumePopup、创建弹出窗口并初始化圆角区域与字体。
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         let wc = WNDCLASSEXW {
@@ -235,6 +228,7 @@ fn ensure_created() -> Option<HWND> {
 
 unsafe fn apply_round_rgn(hwnd: HWND, w: i32, h: i32, s: f32) {
     let rad = (14.0 * s).round() as i32;
+    // SAFETY: hwnd 为有效音量浮窗句柄；CreateRoundRectRgn 返回非空区域后所有权移交给 SetWindowRgn。
     unsafe {
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
         if !rgn.is_invalid() {
@@ -246,20 +240,24 @@ unsafe fn apply_round_rgn(hwnd: HWND, w: i32, h: i32, s: f32) {
 fn place_near_pet(hwnd: HWND) {
     let Some(pet) = super::main_hwnd() else { return };
     let mut pr = RECT::default();
-    if unsafe { GetWindowRect(pet, &mut pr) }.is_err() {
+    // SAFETY: pet 为宠物主窗口句柄，pr 为栈上可写 RECT。
+    let rect_res = unsafe { GetWindowRect(pet, &mut pr) };
+    if rect_res.is_err() {
         return;
     }
-    let s = dpi_scale(pet);
+    let s = super::win::dpi_scale(pet);
     POP.with(|c| {
         if let Some(p) = c.borrow_mut().as_mut()
             && (p.scale - s).abs() > 0.01
         {
             let old = (p.font, p.bold, p.small);
             p.scale = s;
+            // SAFETY: 在 UI 线程按最新 DPI 重建三套界面字体。
             let nf = unsafe { create_fonts(s) };
             p.font = nf.0;
             p.bold = nf.1;
             p.small = nf.2;
+            // SAFETY: old 已从 VolPopup 替换出来，此时不在 WM_PAINT 中且未选入任何 DC。
             unsafe { delete_fonts(old) };
         }
     });
@@ -268,10 +266,11 @@ fn place_near_pet(hwnd: HWND) {
     let wa = super::work_area_of(pet);
     let gap = (8.0 * s).round() as i32;
     let (x, y) = pick_popup_pos(pr, (w, h), wa, gap);
+    // SAFETY: hwnd 为本模块持有的有效音量浮窗句柄，w/h/s 为新尺寸。
     unsafe {
         apply_round_rgn(hwnd, w, h, s);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
+    super::win::set_window_pos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
 }
 
 /// 交互式打开（右键菜单或聊天口令触发：获取焦点，点外部自动收起）
@@ -284,13 +283,14 @@ pub fn open_interactive() {
         }
     });
     POPUP_VISIBLE.store(true, Ordering::Relaxed);
+    super::win::kill_timer(hwnd, OSD_TIMER_ID);
+    super::win::show_window(hwnd, SW_SHOW);
+    // SAFETY: hwnd 为本线程刚显示的交互式浮窗句柄，SetForegroundWindow 仅按值传句柄。
     unsafe {
-        let _ = KillTimer(Some(hwnd), OSD_TIMER_ID);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    super::win::set_focus(hwnd);
+    super::win::invalidate(hwnd, false);
 }
 
 /// 轻提示打开（`Ctrl + 滚轮` 触发：不抢焦点，2.2 秒无交互自动收起）
@@ -307,13 +307,11 @@ pub fn open_osd() {
         false
     });
     POPUP_VISIBLE.store(true, Ordering::Relaxed);
-    unsafe {
-        if !already_interactive {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(Some(hwnd), OSD_TIMER_ID, OSD_HIDE_MS, None);
-        }
-        let _ = InvalidateRect(Some(hwnd), None, false);
+    if !already_interactive {
+        super::win::show_window(hwnd, SW_SHOWNOACTIVATE);
+        super::win::set_timer(hwnd, OSD_TIMER_ID, OSD_HIDE_MS);
     }
+    super::win::invalidate(hwnd, false);
 }
 
 /// 外部改了音量时重绘面板（若正开着）
@@ -322,9 +320,7 @@ pub fn sync_if_open() {
         return;
     }
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        super::win::invalidate(h, false);
     }
 }
 
@@ -353,10 +349,8 @@ pub fn hide() {
         }
     });
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = KillTimer(Some(h), OSD_TIMER_ID);
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+        super::win::kill_timer(h, OSD_TIMER_ID);
+        super::win::show_window(h, SW_HIDE);
     }
 }
 
@@ -366,11 +360,12 @@ pub fn shutdown() {
     let old = POP.with(|c| c.borrow_mut().take());
     POPUP_HWND.store(0, Ordering::Relaxed);
     if let Some(p) = old {
+        super::win::kill_timer(p.hwnd, OSD_TIMER_ID);
+        if super::win::is_window(p.hwnd) {
+            super::win::destroy_window(p.hwnd);
+        }
+        // SAFETY: 浮窗已销毁且不再绘制，可安全释放其持有的 GDI 字体句柄。
         unsafe {
-            let _ = KillTimer(Some(p.hwnd), OSD_TIMER_ID);
-            if IsWindow(Some(p.hwnd)).as_bool() {
-                let _ = DestroyWindow(p.hwnd);
-            }
             delete_fonts((p.font, p.bold, p.small));
         }
     }
@@ -447,9 +442,7 @@ fn apply_slider_drag(kind: DragKind, lx: f32, commit_disk: bool) {
     }
     crate::services::audio::apply_config_volume();
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        super::win::invalidate(h, false);
     }
 }
 
@@ -462,13 +455,13 @@ fn toggle_mute() {
     super::menu::refresh();
     super::settings::sync_external_volume();
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        super::win::invalidate(h, false);
     }
 }
 
 unsafe fn paint(hwnd: HWND) {
+    // SAFETY: 仅在 WM_PAINT 期间由 UI 线程调用；BeginPaint/EndPaint 成对匹配，
+    // 临时内存 DC、位图、画刷与画笔均在恢复原选定对象后释放。
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -630,6 +623,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            // SAFETY: 仅在 Win32 派发 WM_PAINT 且 hwnd 有效时调用 paint。
             unsafe { paint(hwnd) };
             LRESULT(0)
         }
@@ -637,6 +631,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let clickable = POP.with(|c| {
                 c.borrow().as_ref().is_some_and(|p| p.hover != HoverPart::None || p.drag != DragKind::None)
             });
+            // SAFETY: 使用系统预定义光标资源 IDC_HAND/IDC_ARROW 设置当前鼠标指针。
             unsafe {
                 let cur = LoadCursorW(None, if clickable { IDC_HAND } else { IDC_ARROW }).unwrap_or_default();
                 SetCursor(Some(cur));
@@ -650,27 +645,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let Some(p) = g.as_mut() else { return DragKind::None };
                 if !p.tracking_leave {
                     p.tracking_leave = true;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
+                    super::win::track_mouse_leave(hwnd);
                 }
                 if p.osd_mode {
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), OSD_TIMER_ID);
-                    }
+                    super::win::kill_timer(hwnd, OSD_TIMER_ID);
                 }
                 let next_hover = hover_at(lx, ly);
                 if next_hover != p.hover {
                     p.hover = next_hover;
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    super::win::invalidate(hwnd, false);
                 }
                 p.drag
             });
@@ -686,16 +669,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 p.tracking_leave = false;
                 if p.hover != HoverPart::None {
                     p.hover = HoverPart::None;
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    super::win::invalidate(hwnd, false);
                 }
                 p.osd_mode && p.drag == DragKind::None
             });
             if rearm_osd {
-                unsafe {
-                    SetTimer(Some(hwnd), OSD_TIMER_ID, 1200, None);
-                }
+                super::win::set_timer(hwnd, OSD_TIMER_ID, 1200);
             }
             LRESULT(0)
         }
@@ -707,11 +686,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     && p.osd_mode
                 {
                     p.osd_mode = false;
+                    super::win::kill_timer(hwnd, OSD_TIMER_ID);
+                    // SAFETY: 用户点击了当前可见的 OSD 浮窗，将其切为前景窗口以接收交互。
                     unsafe {
-                        let _ = KillTimer(Some(hwnd), OSD_TIMER_ID);
                         let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(hwnd));
                     }
+                    super::win::set_focus(hwnd);
                 }
             });
             if hit_rect(lx, ly, close_rect()) {
@@ -735,9 +715,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         p.drag = kind;
                     }
                 });
-                unsafe {
-                    let _ = SetCapture(hwnd);
-                }
+                super::win::set_capture(hwnd);
                 apply_slider_drag(kind, lx, false);
             }
             LRESULT(0)
@@ -751,9 +729,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     .unwrap_or(DragKind::None)
             });
             if drag != DragKind::None {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                super::win::release_capture();
                 apply_slider_drag(drag, lx, true);
             }
             LRESULT(0)
@@ -773,6 +749,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 x: (lp.0 & 0xffff) as u16 as i16 as i32,
                 y: ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32,
             };
+            // SAFETY: hwnd 为当前接收消息的有效窗口，pt 为栈上可写 POINT。
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
@@ -797,9 +774,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             crate::services::audio::apply_config_volume();
             super::menu::refresh();
             super::settings::sync_external_volume();
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            super::win::invalidate(hwnd, false);
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -820,9 +795,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 crate::services::audio::apply_config_volume();
                 super::menu::refresh();
                 super::settings::sync_external_volume();
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                super::win::invalidate(hwnd, false);
             }
             LRESULT(0)
         }
@@ -842,13 +815,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DPICHANGED_U32 => {
             if is_visible() {
                 place_near_pet(hwnd);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                super::win::invalidate(hwnd, false);
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            // SAFETY: 将未处理的窗口消息按 Win32 约定透传给 DefWindowProcW。
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
     }
 }
 

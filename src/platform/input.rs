@@ -20,6 +20,7 @@ fn mouse(lp: LPARAM, f: impl FnOnce(&mut Plat, (f32, f32, i32, i32)) -> MouseEv)
 }
 
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 由 Win32 在主 UI 线程回调并保证 hwnd 有效；WM_DROPFILES 的 HDROP 经 DragFinish 释放，WM_COPYDATA 指针与长度经边界检查后再构造只读切片。
     unsafe {
         match msg {
             WM_APP_EVENT => {
@@ -137,7 +138,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             WM_DPICHANGED => {
                 // 可能是在借着状态时（SetWindowPos 里）同步进来的，转一道 Post 再处理
-                let _ = PostMessageW(Some(hwnd), WM_APP_DPI, WPARAM(wp.0 & 0xffff), LPARAM(0));
+                win::post_message(hwnd, WM_APP_DPI, wp.0 & 0xffff, 0);
                 LRESULT(0)
             }
             WM_APP_DPI => {
@@ -157,7 +158,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 volume::hide();
                 let dbl = msg == WM_LBUTTONDBLCLK;
                 LEFT_DOWN.with(|d| d.set(true));
-                let _ = SetCapture(hwnd);
+                win::set_capture(hwnd);
                 mouse(lp, |s, (x, y, sx, sy)| {
                     s.drag_off = (sx - s.x, sy - s.y);
                     s.dbl_pending = dbl;
@@ -167,7 +168,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             WM_LBUTTONUP => {
                 LEFT_DOWN.with(|d| d.set(false));
-                let _ = ReleaseCapture();
+                win::release_capture();
                 if let Some(ev) = with(|s| {
                     let (x, y, sx, sy) = s.mouse_pos(lp);
                     if std::mem::take(&mut s.dbl_pending) {
@@ -184,8 +185,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             WM_CAPTURECHANGED => {
                 // 拖动中被 Alt+Tab / UAC / 弹窗抢走鼠标捕获：主动结束拖拽防止卡死
                 if LEFT_DOWN.with(|d| d.replace(false)) {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
+                    let pt = win::cursor_pos().unwrap_or_default();
                     if let Some(ev) = with(|s| {
                         s.dbl_pending = false;
                         MouseEv::Up {
@@ -226,13 +226,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 mouse(lp, |s, (x, y, sx, sy)| {
                     if !s.tracking {
                         s.tracking = true;
-                        let mut t = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: s.hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut t);
+                        win::track_mouse_leave(s.hwnd);
                     }
                     MouseEv::Move { x, y, sx, sy }
                 });

@@ -158,10 +158,9 @@ fn install_claude(home: &Path, exe: &Path) -> Result<(), String> {
         let _ = std::fs::copy(&path, &bak);
     }
     let hooks_val = root.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
-    if !hooks_val.is_object() {
+    let Some(hooks) = hooks_val.as_object_mut() else {
         return Err("Claude Code settings.json 中的 hooks 字段不是对象，未做修改".into());
-    }
-    let hooks = hooks_val.as_object_mut().unwrap();
+    };
     for (ev_name, kind) in [("Stop", "done"), ("Notification", "wait")] {
         let entry = hooks.entry(ev_name).or_insert_with(|| Value::Array(Vec::new()));
         let Some(arr) = entry.as_array_mut() else {

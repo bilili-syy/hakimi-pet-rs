@@ -64,7 +64,7 @@ pub fn norm_birthday(s: &str) -> Option<String> {
 fn today_local() -> String {
     #[cfg(windows)]
     {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let t = crate::platform::win::local_time();
         format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
     }
     #[cfg(not(windows))]

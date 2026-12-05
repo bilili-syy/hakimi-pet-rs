@@ -183,9 +183,7 @@ pub(super) fn memo_done_selected(hwnd: HWND) {
             d.memo_clear_form();
             d.memo_msg("✔ 划掉啦");
         });
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 2, 50, None);
-        }
+        win::set_timer(hwnd, 2, 50);
     }
 }
 
@@ -198,9 +196,7 @@ pub(super) fn memo_del_selected(hwnd: HWND) {
             d.memo_clear_form();
             d.memo_msg("已删除");
         });
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 2, 50, None);
-        }
+        win::set_timer(hwnd, 2, 50);
     }
 }
 

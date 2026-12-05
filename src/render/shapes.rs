@@ -65,11 +65,15 @@ fn glyph_path(shape: FxShape) -> Option<Path> {
         FxShape::Note(n) => {
             // 符头（斜椭圆近似）+ 符干 + 符尾/横梁
             let head = |pb: &mut PathBuilder, cx: f32, cy: f32| {
-                pb.push_oval(tiny_skia::Rect::from_xywh(cx - 0.12, cy - 0.085, 0.24, 0.17).unwrap());
+                if let Some(r) = tiny_skia::Rect::from_xywh(cx - 0.12, cy - 0.085, 0.24, 0.17) {
+                    pb.push_oval(r);
+                }
             };
             if n == 0 {
                 head(&mut pb, -0.08, 0.25);
-                pb.push_rect(tiny_skia::Rect::from_xywh(0.02, -0.38, 0.05, 0.63).unwrap());
+                if let Some(r) = tiny_skia::Rect::from_xywh(0.02, -0.38, 0.05, 0.63) {
+                    pb.push_rect(r);
+                }
                 pb.move_to(0.07, -0.38);
                 pb.cubic_to(0.12, -0.25, 0.30, -0.20, 0.22, 0.0);
                 pb.cubic_to(0.24, -0.15, 0.14, -0.22, 0.07, -0.24);
@@ -77,8 +81,12 @@ fn glyph_path(shape: FxShape) -> Option<Path> {
             } else {
                 head(&mut pb, -0.26, 0.27);
                 head(&mut pb, 0.20, 0.20);
-                pb.push_rect(tiny_skia::Rect::from_xywh(-0.16, -0.30, 0.05, 0.57).unwrap());
-                pb.push_rect(tiny_skia::Rect::from_xywh(0.30, -0.37, 0.05, 0.57).unwrap());
+                if let Some(r) = tiny_skia::Rect::from_xywh(-0.16, -0.30, 0.05, 0.57) {
+                    pb.push_rect(r);
+                }
+                if let Some(r) = tiny_skia::Rect::from_xywh(0.30, -0.37, 0.05, 0.57) {
+                    pb.push_rect(r);
+                }
                 pb.move_to(-0.16, -0.30);
                 pb.line_to(0.35, -0.37);
                 pb.line_to(0.35, -0.27);
@@ -150,7 +158,9 @@ struct GlyphCache {
 
 static GLYPHS: std::sync::LazyLock<GlyphCache> = std::sync::LazyLock::new(|| {
     let mut pb = PathBuilder::new();
-    pb.push_oval(tiny_skia::Rect::from_xywh(-0.17, 0.02, 0.09, 0.18).unwrap());
+    if let Some(r) = tiny_skia::Rect::from_xywh(-0.17, 0.02, 0.09, 0.18) {
+        pb.push_oval(r);
+    }
     GlyphCache {
         heart: glyph_path(FxShape::Heart),
         spark: glyph_path(FxShape::Spark),

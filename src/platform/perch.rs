@@ -3,8 +3,8 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed,
+    WS_EX_TOOLWINDOW,
 };
 
 /// 矩形（物理像素）
@@ -63,12 +63,14 @@ pub fn moved(a: R, b: R) -> bool {
 
 fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 128];
+    // SAFETY: buf 为栈上可写 UTF-16 缓冲区，GetClassNameW 不会越界写入。
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 /// 窗口的可见边框（去掉 Win10/11 看不见的拖拽边）
 pub fn frame_rect(h: HWND) -> Option<R> {
+    // SAFETY: r 为栈上可写 RECT，DwmGetWindowAttribute 传入字节长度与 size_of::<RECT>() 严格一致。
     unsafe {
         let mut r = RECT::default();
         if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_ok()
@@ -83,8 +85,12 @@ pub fn frame_rect(h: HWND) -> Option<R> {
 
 /// 窗口现在还能坐吗（存在、可见、没最小化/最大化、没被藏起来）
 pub fn usable(h: HWND) -> bool {
+    if h.0.is_null() || !super::win::is_window(h) || !super::win::is_window_visible(h) {
+        return false;
+    }
+    // SAFETY: 对有效或失效的 HWND 查询最小化/最大化及 DWM cloaked 属性均安全，cloaked 为栈上 4 字节 u32。
     unsafe {
-        if h.0.is_null() || !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+        if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
             return false;
         }
         let mut cloaked: u32 = 0;
@@ -97,10 +103,12 @@ pub fn usable(h: HWND) -> bool {
 
 /// 当前前台窗口（排除自己、桌面、任务栏、工具窗口）
 pub fn foreground(own: &[HWND]) -> Option<(HWND, R)> {
+    // SAFETY: GetForegroundWindow 无前置条件，安全返回当前前台窗口句柄。
     let h = unsafe { GetForegroundWindow() };
     if h.0.is_null() || own.contains(&h) || !usable(h) {
         return None;
     }
+    // SAFETY: h 已通过 usable 有效性检查，GetWindowLongW 只读查询扩展样式。
     let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
     if ex & WS_EX_TOOLWINDOW.0 != 0 {
         return None;

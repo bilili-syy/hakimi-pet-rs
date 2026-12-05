@@ -211,7 +211,7 @@ fn pickv(v: Vec<String>) -> String { let i = fastrand::usize(..v.len()); v.into_
 /// 当地时间的小时（凌晨 0~6 点算夜里）
 fn local_hour() -> u16 {
     #[cfg(windows)]
-    unsafe { windows::Win32::System::SystemInformation::GetLocalTime().wHour }
+    { crate::platform::win::local_time().wHour }
     #[cfg(not(windows))]
     12
 }

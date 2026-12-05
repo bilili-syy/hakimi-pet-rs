@@ -22,9 +22,7 @@ impl Fake {
 fn inject(id: &str) {
     MENU_QUEUE.lock().unwrap().push_back(id.into());
     if let Some(h) = main_hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_MENU, WPARAM(0), LPARAM(0));
-        }
+        win::post_message(h, WM_APP_MENU, 0, 0);
     }
 }
 

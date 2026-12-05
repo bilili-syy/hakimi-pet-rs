@@ -1,6 +1,6 @@
 //! 系统杂项：单实例、开机自启（HKCU\...\Run）、ShellExecute 打开路径、宽字符串工具。
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, LPARAM, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -8,7 +8,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub const WINDOW_CLASS: PCWSTR = w!("HakimiPetRsWindow");
@@ -29,6 +29,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 /// 静默退出，桌面上什么都看不到。现在不同桌面各管各的。
 pub fn single_instance(msg: u32) -> Option<HANDLE> {
     let name = wide(&format!("{MUTEX_PREFIX}.{}", desktop_name().unwrap_or_default()));
+    // SAFETY: name 为 NUL 结尾 UTF-16 缓冲，WINDOW_CLASS 为静态宽串；已存在实例时立即 CloseHandle 并通知既有窗口。
     unsafe {
         let h = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -38,7 +39,7 @@ pub fn single_instance(msg: u32) -> Option<HANDLE> {
                 if let Ok(w) = FindWindowW(WINDOW_CLASS, PCWSTR::null())
                     && !w.0.is_null()
                 {
-                    let _ = PostMessageW(Some(w), msg, WPARAM(0), LPARAM(0));
+                    super::win::post_message(w, msg, 0, 0);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -52,6 +53,7 @@ pub fn single_instance(msg: u32) -> Option<HANDLE> {
 
 /// 当前线程所在桌面的名字（一般是 "Default"）
 fn desktop_name() -> Option<String> {
+    // SAFETY: 查询当前线程桌面句柄并向栈上 buf 写入桌面名，字节长度与 buf 容量严格一致。
     unsafe {
         let d = GetThreadDesktop(GetCurrentThreadId()).ok()?;
         let mut buf = [0u16; 256];
@@ -77,6 +79,7 @@ fn exe_cmd() -> Option<String> {
 /// 开机自启是否开着（Run 里有我们的项且指向当前 exe）
 pub fn is_autostart() -> bool {
     let Some(want) = exe_cmd() else { return false };
+    // SAFETY: RUN_KEY/RUN_VALUE 为静态宽串，buf 与 size 指向当前栈帧可写缓冲区。
     unsafe {
         let mut buf = [0u16; 1024];
         let mut size = (buf.len() * 2) as u32;
@@ -98,6 +101,7 @@ pub fn is_autostart() -> bool {
 }
 
 pub fn set_autostart(on: bool) {
+    // SAFETY: RUN_KEY/RUN_VALUE 为静态宽串，写入时 v 为 NUL 结尾 UTF-16 切片且字节长度准确。
     unsafe {
         let r = if on {
             let Some(cmd) = exe_cmd() else { return };
@@ -125,6 +129,7 @@ pub fn open_url(url: &str) {
         return;
     }
     let u = HSTRING::from(url);
+    // SAFETY: u 为已校验 http/https 协议的有效 HSTRING，交由 ShellExecuteW 打开默认浏览器。
     unsafe {
         ShellExecuteW(None, w!("open"), &u, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
@@ -133,6 +138,7 @@ pub fn open_url(url: &str) {
 /// 用资源管理器 / 默认程序打开文件或文件夹；如果 .json 没关联默认程序则退回记事本
 pub fn open_path(path: &std::path::Path) {
     let p = HSTRING::from(path.as_os_str());
+    // SAFETY: p 为有效 HSTRING 路径，通过 ShellExecuteW 交由系统默认程序或记事本打开。
     unsafe {
         let r = ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         if (r.0 as isize) <= 32 {

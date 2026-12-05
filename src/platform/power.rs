@@ -10,8 +10,8 @@ use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
-    WS_CAPTION, WS_THICKFRAME,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, WS_CAPTION,
+    WS_THICKFRAME,
 };
 
 const PROBE_MS: u64 = 2000;
@@ -68,10 +68,11 @@ pub fn maybe_probe(now: u64, pet: HWND) {
 
 fn probe(pet: HWND) -> (bool, bool, bool) {
     let locked = is_workstation_locked();
+    // SAFETY: 在 UI 线程查询前台窗口与桌宠窗口可见/最小化状态，fg 经非空校验后传入 is_fullscreen。
     unsafe {
         let fg = GetForegroundWindow();
         let fs = !locked && !fg.is_invalid() && fg != pet && is_fullscreen(fg, pet);
-        if !IsWindowVisible(pet).as_bool() || IsIconic(pet).as_bool() {
+        if !super::win::is_window_visible(pet) || IsIconic(pet).as_bool() {
             return (true, fs, locked);
         }
         if locked || fg.is_invalid() {
@@ -87,29 +88,42 @@ fn probe(pet: HWND) -> (bool, bool, bool) {
 /// 前台窗口盖住了她所在的整个显示器（不是任务栏/桌面，也不误判自动隐藏任务栏下的普通最大化窗口）。
 /// 结合 SHQueryUserNotificationState 兜底 D3D 独占全屏、演示模式以及 F11 保留窗口样式的全屏程序。
 unsafe fn is_fullscreen(fg: HWND, pet: HWND) -> bool {
+    // SAFETY: SHQueryUserNotificationState 无前置条件，只读查询 Shell 通知状态。
     let quns = unsafe { SHQueryUserNotificationState() }.ok();
     if matches!(quns, Some(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)) {
         return true;
     }
     let mut cls = [0u16; 32];
+    // SAFETY: cls 为栈上可写 UTF-16 缓冲区，GetClassNameW 不会越界写入。
     let n = unsafe { GetClassNameW(fg, &mut cls) } as usize;
     let cls = String::from_utf16_lossy(&cls[..n.min(cls.len())]);
     if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return false; }
     // 普通桌面态（非 QUNS_BUSY）下，排除带标准标题栏+可调边框的窗口，避免把自动隐藏任务栏时的最大化误判为全屏；
     // 若 Shell 已判定为 QUNS_BUSY（如 F11 全屏但未去掉样式位），则放行后续尺寸覆盖校验。
+    // SAFETY: GetWindowLongW 只读查询窗口样式，无效句柄由 Win32 返回 0。
     let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
     if quns != Some(QUNS_BUSY) && (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_THICKFRAME.0) != 0 {
         return false;
     }
+    // SAFETY: MonitorFromWindow 仅按句柄查询最近显示器，无指针解引用。
     let mon = unsafe { MonitorFromWindow(pet, MONITOR_DEFAULTTONEAREST) };
-    if unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) } != mon { return false; }
+    // SAFETY: MonitorFromWindow 仅按句柄查询前台窗口所在显示器。
+    let fg_mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    if fg_mon != mon { return false; }
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() { return false; }
+    // SAFETY: mi 为栈上可写 MONITORINFO 且已设置正确的 cbSize。
+    let got_mi = unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool();
+    if !got_mi { return false; }
     let mut r = RECT::default();
+    // SAFETY: r 为栈上可写 RECT，传入字节长度与 size_of::<RECT>() 严格一致。
     let got_dwm = unsafe {
         DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_ok()
     };
-    if !got_dwm && unsafe { GetWindowRect(fg, &mut r) }.is_err() { return false; }
+    if !got_dwm {
+        // SAFETY: r 为栈上可写 RECT，GetWindowRect 仅写入窗口外接矩形。
+        let got_rect = unsafe { GetWindowRect(fg, &mut r) }.is_ok();
+        if !got_rect { return false; }
+    }
     covers(&r, &mi.rcMonitor)
 }
 
@@ -119,8 +133,14 @@ pub unsafe fn fullscreen_now(now: u64, pet: HWND) -> bool {
     if t > 0 && now.saturating_sub(t) < PROBE_MS {
         return fs;
     }
+    // SAFETY: GetForegroundWindow 无前置条件，安全返回当前前台窗口句柄。
     let fg = unsafe { GetForegroundWindow() };
-    let fs = !fg.is_invalid() && fg != pet && unsafe { is_fullscreen(fg, pet) };
+    let fs = if !fg.is_invalid() && fg != pet {
+        // SAFETY: fg 已通过非空校验且非桌宠自身，安全查询其全屏状态。
+        unsafe { is_fullscreen(fg, pet) }
+    } else {
+        false
+    };
     LAST_FS.with(|c| c.set((now, fs)));
     fs
 }
@@ -130,7 +150,9 @@ fn covers(r: &RECT, m: &RECT) -> bool { r.left <= m.left && r.top <= m.top && r.
 fn on_battery() -> bool {
     let mut st = SYSTEM_POWER_STATUS::default();
     // ACLineStatus：0 = 电池，1 = 插电，255 = 未知（台式机）
-    unsafe { GetSystemPowerStatus(&mut st) }.is_ok() && st.ACLineStatus == 0
+    // SAFETY: st 为栈上可写 SYSTEM_POWER_STATUS，由 Win32 写入当前电源状态。
+    let ok = unsafe { GetSystemPowerStatus(&mut st) }.is_ok();
+    ok && st.ACLineStatus == 0
 }
 
 #[cfg(test)]
