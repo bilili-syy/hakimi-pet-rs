@@ -153,6 +153,7 @@ const ID_AUTOSTART: i32 = 150;
 const ID_FS_HIDE: i32 = 166;
 const ID_ROAST: i32 = 173;
 const ID_ROAST_HOTKEY: i32 = 177;
+const ID_CLEAN_LEGACY: i32 = 178;
 const ID_CODING_HOOK: i32 = 174;
 const ID_CODING_STATUS: i32 = 175;
 const ID_STREAM_PRIVACY: i32 = 176;
@@ -887,10 +888,11 @@ impl Dlg {
         let off = self.edit(p, ID_OFFWORK, 0, [X0 + 88.0, 262.0, 70.0, 26.0]);
         cue(off, "18:00");
         self.hint(p, "填 0 或留空 = 不提醒。番茄钟在右键「🧰 工具」里开。", [X0 + 166.0, 262.0, W - X0 - 182.0, 40.0]);
-        self.button(p, ID_DATADIR, "打开数据文件夹", 0, [X0, 318.0, 170.0, 30.0]);
-        self.button(p, ID_FORGET, "清空聊天记录", 0, [X0 + 182.0, 318.0, 170.0, 30.0]);
-        self.button(p, ID_RAWFILE, "编辑设置文件（高级）", 0, [X0, 356.0, 170.0, 30.0]);
-        self.button(p, ID_RELOAD, "重新读取设置文件", 0, [X0 + 182.0, 356.0, 170.0, 30.0]);
+        self.button(p, ID_DATADIR, "打开数据文件夹", 0, [X0, 318.0, 122.0, 30.0]);
+        self.button(p, ID_FORGET, "清空聊天记录", 0, [X0 + 130.0, 318.0, 122.0, 30.0]);
+        self.button(p, ID_CLEAN_LEGACY, "清理旧版残留", 0, [X0 + 260.0, 318.0, 124.0, 30.0]);
+        self.button(p, ID_RAWFILE, "编辑设置文件（高级）", 0, [X0, 356.0, 186.0, 30.0]);
+        self.button(p, ID_RELOAD, "重新读取设置文件", 0, [X0 + 198.0, 356.0, 186.0, 30.0]);
         self.hint(p, "高级：摸鱼关键词、进程名等在设置文件里改，改完点「重新读取设置文件」。", [X0, 394.0, W - X0 - 16.0, 40.0]);
         self.button(p, ID_UPDATE, "检查更新", 0, [X0, 438.0, 170.0, 30.0]);
         self.add(p, w!("STATIC"), &format!("当前版本 v{}", crate::services::update::CURRENT), SS_CENTERIMAGE, 0, ID_UPDATE_RESULT, [X0 + 182.0, 438.0, W - X0 - 198.0, 30.0]);
@@ -1433,6 +1435,36 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         (ID_FORGET, 0) => {
             if msgbox(hwnd, "确定清空和哈基米的聊天记录吗？清空后她就不记得之前聊过什么了。", MB_YESNO | MB_ICONQUESTION) == IDYES.0 {
                 menu("forget");
+            }
+        }
+        (ID_CLEAN_LEGACY, 0) => {
+            let scan = crate::core::legacy_cleanup::scan();
+            if scan.items.is_empty() {
+                msgbox(hwnd, "数据文件夹里没有检测到旧版 Electron 残留，已经很干净啦！", MB_OK);
+            } else {
+                let mb = scan.total_bytes as f64 / (1024.0 * 1024.0);
+                let prompt = format!(
+                    "检测到 {} 项旧版 Electron 浏览器残留（约 {:.2} MB）：\n{}\n\n仅清理上述白名单缓存，绝不会触碰设置、存档、聊天记录、备忘录、记忆、语音缓存和角色包。\n确定清理吗？",
+                    scan.items.len(),
+                    mb,
+                    scan.items.join("、")
+                );
+                if msgbox(hwnd, &prompt, MB_YESNO | MB_ICONQUESTION) == IDYES.0 {
+                    let res = crate::core::legacy_cleanup::clean();
+                    let freed_mb = res.freed_bytes as f64 / (1024.0 * 1024.0);
+                    let done = if res.failed.is_empty() {
+                        format!("已清理 {} 项旧版残留，释放约 {:.2} MB 空间～", res.removed, freed_mb)
+                    } else {
+                        format!(
+                            "已清理 {} 项（约 {:.2} MB），另有 {} 项被占用暂未删除：{}",
+                            res.removed,
+                            freed_mb,
+                            res.failed.len(),
+                            res.failed.join("、")
+                        )
+                    };
+                    msgbox(hwnd, &done, MB_OK);
+                }
             }
         }
         (ID_RELOAD, 0) => {
