@@ -231,6 +231,8 @@ thread_local! {
     static EXT_THROTTLE: RefCell<ipc::Throttle> = RefCell::new(ipc::Throttle::default());
     /// 全屏程序（游戏等）在前台时是我们把她藏起来的：退出全屏再放出来；主人自己藏的不管
     static FS_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 系统睡眠/挂起期间停掉帧定时器（PBT_APMSUSPEND → true，PBT_APMRESUME* → false）
+    static SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// 全屏自动隐藏：(现在全屏没有, 她现在可见没有, 之前是不是全屏藏的) → (要不要改可见性, 新标记)
@@ -600,42 +602,108 @@ fn pump() {
     rearm();
 }
 
+/// 隐藏 / 全屏 / 锁屏 / 睡眠时停掉帧定时器（首次显示前除外，确保首帧能正常绘制并展示窗口）
+fn frames_paused(s: &Plat, visible_override: Option<bool>) -> bool {
+    if !s.shown_once {
+        return false;
+    }
+    let visible = visible_override.unwrap_or_else(|| s.is_visible());
+    let fs = FS_HIDDEN.with(|c| c.get()) || power::is_fullscreen_cached();
+    let locked = power::is_locked_cached();
+    let suspended = SUSPENDED.with(|c| c.get());
+    power::should_pause_frames(visible, fs, locked, suspended)
+}
+
+/// 纯函数：计算「帧定时器暂停」时最早的唤醒时刻（只留提醒 / 番茄钟 / 备忘 / 全屏或锁屏恢复探测）
+fn paused_wakeup_due(
+    now: u64,
+    reminder_due: Option<u64>,
+    pomo_due: Option<u64>,
+    memo_due: Option<u64>,
+    watch_due: Option<u64>,
+    need_recovery_probe: bool,
+) -> Option<u64> {
+    let mut due: Option<u64> = None;
+    let mut fold = |t: u64| {
+        due = Some(match due {
+            Some(cur) => cur.min(t),
+            None => t,
+        });
+    };
+    if let Some(t) = reminder_due { fold(t); }
+    if let Some(t) = pomo_due { fold(t); }
+    if let Some(t) = memo_due { fold(t); }
+    if let Some(t) = watch_due { fold(t); }
+    if need_recovery_probe { fold(now + 2000); }
+    due
+}
+
 /// 重排唯一的定时器到最早的到期时间
 fn rearm() {
+    rearm_with(None);
+}
+
+fn rearm_with(visible_override: Option<bool>) {
     with(|s| {
         if s.quitting {
             return;
         }
         let now = now_ms();
-        let mut due = s.next_frame;
-        if s.phys_active() {
-            due = due.min(s.phys_last + PHYS_STEP);
-        }
-        if let Some(p) = &s.perch {
-            due = due.min(p.next);
-        }
-        if s.cursor_poll > 0 {
-            due = due.min(s.cursor_next);
-        }
-        if let Some(t) = s.watch_next {
-            due = due.min(t);
-        }
-        if let Some(t) = s.reminders.next_deadline() {
-            due = due.min(t);
-        }
-        if let Some(p) = &s.pomodoro {
+        let paused = frames_paused(s, visible_override);
+        let reminder_due = s.reminders.next_deadline();
+        let pomo_due = s.pomodoro.as_ref().map(|p| {
             // 番茄钟期间至少每 15 秒醒一次，保证隐藏态下托盘 Tooltip 剩余分钟数也能准时刷新
-            due = due.min(now + p.end.saturating_sub(pomo_now_ms()).min(15_000));
+            now + p.end.saturating_sub(pomo_now_ms()).min(15_000)
+        });
+        let memo_due = crate::core::memo::ms_until_next(crate::core::memo::Now::get()).map(|ms| now + ms.min(MEMO_RECHECK));
+        let due = if paused {
+            let suspended = SUSPENDED.with(|c| c.get());
+            let locked = power::is_locked_cached();
+            let fs = FS_HIDDEN.with(|c| c.get()) || power::is_fullscreen_cached();
+            // 仅在「全屏自动隐藏 / 锁屏」且未进入睡眠时保留 2 秒恢复探测；手动藏起来或睡眠时完全不醒帧循环
+            let need_probe = !suspended && (fs || locked);
+            let watch_due = if !suspended && !locked { s.watch_next } else { None };
+            paused_wakeup_due(now, reminder_due, pomo_due, memo_due, watch_due, need_probe)
+        } else {
+            let mut due = s.next_frame;
+            if s.phys_active() {
+                due = due.min(s.phys_last + PHYS_STEP);
+            }
+            if let Some(p) = &s.perch {
+                due = due.min(p.next);
+            }
+            if s.cursor_poll > 0 {
+                due = due.min(s.cursor_next);
+            }
+            if let Some(t) = s.watch_next {
+                due = due.min(t);
+            }
+            if let Some(t) = reminder_due {
+                due = due.min(t);
+            }
+            if let Some(t) = pomo_due {
+                due = due.min(t);
+            }
+            if let Some(t) = memo_due {
+                due = due.min(t);
+            }
+            Some(due)
+        };
+        match due {
+            Some(target) => {
+                let ms = target.saturating_sub(now).clamp(1, 0x7fff_ffff) as u32;
+                unsafe {
+                    SetTimer(Some(s.hwnd), TIMER_ID, ms, None);
+                }
+                hrtimer::arm(ms);
+            }
+            None => {
+                unsafe {
+                    let _ = KillTimer(Some(s.hwnd), TIMER_ID);
+                }
+                hrtimer::cancel();
+            }
         }
-        // 备忘录：排到下一条提醒的时间
-        if let Some(ms) = crate::core::memo::ms_until_next(crate::core::memo::Now::get()) {
-            due = due.min(now + ms.min(MEMO_RECHECK));
-        }
-        let ms = due.saturating_sub(now).clamp(1, 0x7fff_ffff) as u32;
-        unsafe {
-            SetTimer(Some(s.hwnd), TIMER_ID, ms, None);
-        }
-        hrtimer::arm(ms);
     });
 }
 
@@ -706,8 +774,8 @@ fn tick() {
         emit(e);
     }
     pump();
-    // 帧
-    let due = with(|s| !s.quitting && now >= s.next_frame).unwrap_or(false);
+    // 帧（隐藏、全屏、锁屏、睡眠时跳过帧推进与绘制，省掉全部渲染与 blit 开销）
+    let due = with(|s| !s.quitting && !frames_paused(s, None) && now >= s.next_frame).unwrap_or(false);
     if due {
         let mut out = Vec::new();
         let delay = with_handler(|h| h.frame(now, &mut out)).unwrap_or(200);
@@ -1216,6 +1284,7 @@ impl Plat {
         }
         if on {
             self.shown_once = true;
+            self.next_frame = now_ms();
             self.layout_chat();
         } else {
             self.toy = None;
@@ -2026,8 +2095,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 do_quit();
                 LRESULT(0)
             }
-            // 睡眠醒来 / 改了系统时间：马上重排定时器，错过的备忘会在下一次 tick 合并补发
-            WM_POWERBROADCAST | WM_TIMECHANGE => {
+            WM_SHOWWINDOW => {
+                let showing = wp.0 != 0;
+                if showing {
+                    with(|s| s.next_frame = now_ms());
+                }
+                rearm_with(Some(showing));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // 系统睡眠/醒来：睡眠时停帧定时器；醒来或改时间时立刻重排并补发错过的备忘
+            WM_POWERBROADCAST => {
+                const PBT_APMSUSPEND: usize = 0x0004;
+                const PBT_APMRESUMESUSPEND: usize = 0x0007;
+                const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+                match wp.0 {
+                    PBT_APMSUSPEND => SUSPENDED.with(|c| c.set(true)),
+                    PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                        SUSPENDED.with(|c| c.set(false));
+                        with(|s| s.next_frame = now_ms());
+                    }
+                    _ => {}
+                }
+                MEMO_NEXT.with(|m| m.set(0));
+                rearm();
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_TIMECHANGE => {
                 MEMO_NEXT.with(|m| m.set(0));
                 rearm();
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -2080,5 +2173,15 @@ mod fs_autohide_tests {
         // 主人自己藏的：进全屏、出全屏都不动
         assert_eq!(fs_autohide(true, false, false), (None, false));
         assert_eq!(fs_autohide(false, false, false), (None, false));
+    }
+
+    #[test]
+    fn paused_wakeup_only_keeps_reminders_pomo_memo_and_probe() {
+        // 手动隐藏且无提醒/番茄钟/备忘/摸鱼 → 完全停掉定时器
+        assert_eq!(super::paused_wakeup_due(1000, None, None, None, None, false), None);
+        // 有提醒/番茄钟时按最早截止时间唤醒
+        assert_eq!(super::paused_wakeup_due(1000, Some(60_000), Some(15_000), Some(30_000), None, false), Some(15_000));
+        // 全屏自动隐藏或锁屏时保留 2 秒恢复探测
+        assert_eq!(super::paused_wakeup_due(1000, Some(60_000), None, None, None, true), Some(3000));
     }
 }
