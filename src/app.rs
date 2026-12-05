@@ -11,6 +11,7 @@ pub struct App {
 impl App {
     pub fn new(tx: EventSender) -> Self {
         crate::services::audio::init(tx.clone());
+        crate::services::tts::start_maintenance();
         Self { behavior: Behavior::new(tx), renderer: Renderer::new() }
     }
 }

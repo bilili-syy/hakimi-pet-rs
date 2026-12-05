@@ -32,6 +32,8 @@ const AUDIO_FORMAT: &str = "mp3";
 pub const MAX_CACHE_BYTES: u64 = 40 * 1024 * 1024;
 /// 缓存文件扩展名：新写的按内容判断（mp3 / wav），读的时候两种都认
 const CACHE_EXTS: [&str; 2] = ["mp3", "wav"];
+/// 一次性清理旧版遗留 .wav 缓存的标记文件
+const WAV_MIGRATION_MARKER: &str = ".wav-migrated-v1";
 /// 预热最多多少条（main.js 里 items.slice(0, 300)）
 pub const MAX_PREWARM: usize = 300;
 const COOLDOWN: Duration = Duration::from_secs(10);
@@ -193,29 +195,111 @@ fn write_cache_in(dir: &std::path::Path, key: &str, text_key: &str, audio: &[u8]
     if std::fs::hard_link(&main, &alias).is_err() { let _ = std::fs::write(&alias, audio); }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum GroupKey {
+    /// Windows 文件唯一标识 (卷序列号, FileIndexHigh, FileIndexLow)：硬链接共享同一 ID，复制回退或不同台词各自独立
+    FileId(u32, u32, u32),
+    Path(PathBuf),
+}
+
+/// 获取文件的底层唯一物理标识，准确区分「真硬链接」与「复制回退 / 同秒同大小的不同文件」
+fn file_identity(path: &std::path::Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file 在本次调用期间保持有效打开状态，info 为栈上可变结构体
+    let ok = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok() };
+    ok.then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+fn is_dotfile(path: &std::path::Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+}
+
 /// 按修改时间淘汰，直到句数和总大小都在上限内。
-/// 同一句的两个硬链接修改时间和大小都一样，按 (修改时间, 大小) 归成一组，整组留或整组删
+/// 同一句的两个硬链接通过底层文件 ID 归为一组，物理字节只算一次；复制回退或同秒同大小的不同文件各自成组、准确计费。
 fn trim_cache_in(dir: &std::path::Path, max_entries: usize, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut groups: std::collections::HashMap<(std::time::SystemTime, u64), Vec<PathBuf>> = std::collections::HashMap::new();
+    struct Group {
+        mtime: std::time::SystemTime,
+        size: u64,
+        paths: Vec<PathBuf>,
+    }
+    let mut groups: std::collections::HashMap<GroupKey, Group> = std::collections::HashMap::new();
     for e in rd.flatten() {
+        let path = e.path();
+        if is_dotfile(&path) { continue; }
         let Ok(m) = e.metadata() else { continue };
         if !m.is_file() { continue; }
         let Ok(t) = m.modified() else { continue };
-        groups.entry((t, m.len())).or_default().push(e.path());
+        let key = file_identity(&path).map(|(v, hi, lo)| GroupKey::FileId(v, hi, lo)).unwrap_or_else(|| GroupKey::Path(path.clone()));
+        let g = groups.entry(key).or_insert_with(|| Group { mtime: t, size: m.len(), paths: Vec::new() });
+        if t > g.mtime { g.mtime = t; }
+        g.paths.push(path);
     }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.0.0));
+    let mut list: Vec<Group> = groups.into_values().collect();
+    for g in &mut list { g.paths.sort(); }
+    list.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.paths.first().cmp(&b.paths.first())));
     let (mut n, mut bytes, mut full) = (0usize, 0u64, false);
-    for ((_, len), paths) in groups {
-        if !full && n < max_entries && bytes.saturating_add(len) <= max_bytes {
+    for g in list {
+        if !full && n < max_entries && bytes.saturating_add(g.size) <= max_bytes {
             n += 1;
-            bytes = bytes.saturating_add(len);
+            bytes = bytes.saturating_add(g.size);
         } else {
             full = true;
-            for p in paths { let _ = std::fs::remove_file(p); }
+            for p in g.paths { let _ = std::fs::remove_file(p); }
         }
     }
+}
+
+/// 一次性清理旧版遗留的 .wav 缓存（按需会重新合成 mp3），写标记后不再清理新产生的流式 .wav
+fn migrate_legacy_wavs_in(dir: &std::path::Path) -> (usize, u64) {
+    if !dir.is_dir() { return (0, 0); }
+    let marker = dir.join(WAV_MIGRATION_MARKER);
+    if marker.exists() { return (0, 0); }
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
+    let mut seen_ids: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for e in rd.flatten() {
+        let path = e.path();
+        if !path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+            continue;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        if !m.is_file() { continue; }
+        let unique = file_identity(&path).map(|id| seen_ids.insert(id)).unwrap_or(true);
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            if unique { freed = freed.saturating_add(m.len()); }
+        }
+    }
+    let _ = std::fs::write(&marker, format!("cleaned={removed} freed_bytes={freed}\n"));
+    if removed > 0 {
+        crate::core::log::log(&format!(
+            "tts cache: cleaned {removed} legacy .wav files ({:.2} MB)",
+            freed as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    (removed, freed)
+}
+
+fn maintain_cache_in(dir: &std::path::Path, max_entries: usize, max_bytes: u64) {
+    let _ = migrate_legacy_wavs_in(dir);
+    trim_cache_in(dir, max_entries, max_bytes);
+}
+
+/// 启动后在后台线程清理一次旧版 .wav 残留并按上限裁剪 tts-cache（不阻塞 UI）
+pub fn start_maintenance() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("hakimi-tts-trim".into()).spawn(|| {
+            maintain_cache_in(&cache_dir(), MAX_CACHE, MAX_CACHE_BYTES);
+        });
+    });
 }
 
 // ------------------------------------------------------------------ 延迟追踪
@@ -1345,6 +1429,80 @@ mod cache_tests {
         // 按句数：留最新一句的两个键
         assert!(d.join("k5.wav").exists() && d.join("T5.wav").exists());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trim_copy_fallback_counts_both_physical_files() {
+        let d = tmp("copy-fallback");
+        std::fs::create_dir_all(&d).unwrap();
+        // 模拟硬链接失败走复制回退：两个独立文件，内容/大小/修改时间都相同，共占 2000 字节
+        let payload = vec![0xAAu8; 1000];
+        let a = d.join("k1.mp3");
+        let b = d.join("Tk1.mp3");
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::write(&b, &payload).unwrap();
+        let ts = std::time::SystemTime::now();
+        let _ = std::fs::OpenOptions::new().write(true).open(&a).and_then(|f| f.set_modified(ts));
+        let _ = std::fs::OpenOptions::new().write(true).open(&b).and_then(|f| f.set_modified(ts));
+        // 上限 1500 字节：复制回退占 2000 字节，必须裁掉其中一份，总计 ≤ 1500
+        trim_cache_in(&d, 100, 1500);
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "copy-fallback files must be counted separately");
+        let total: u64 = left.iter().map(|e| e.metadata().unwrap().len()).sum();
+        assert!(total <= 1500);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trim_same_second_same_size_distinct_clips_not_misgrouped() {
+        let d = tmp("same-sec-same-size");
+        std::fs::create_dir_all(&d).unwrap();
+        // 两句不同台词，各自硬链接一对，刻意设成完全相同的修改时间和字节长度
+        let clip_a = vec![0x11u8; 1024];
+        let clip_b = vec![0x22u8; 1024];
+        write_cache_in(&d, "a1", "Ta1", &clip_a);
+        write_cache_in(&d, "b1", "Tb1", &clip_b);
+        let ts = std::time::SystemTime::now();
+        for name in ["a1.wav", "Ta1.wav", "b1.wav", "Tb1.wav"] {
+            let _ = std::fs::OpenOptions::new().write(true).open(d.join(name)).and_then(|f| f.set_modified(ts));
+        }
+        // 只留 1 句（或 1500 字节）：只能保留其中一组（2 个硬链接），绝不能归错成 1 组而全留或全删
+        trim_cache_in(&d, 1, 1500);
+        let mut left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left.len(), 2, "must keep exactly one hard-linked pair: {left:?}");
+        let kept_a = left.iter().all(|f| f.contains("a1"));
+        let kept_b = left.iter().all(|f| f.contains("b1"));
+        assert!(kept_a ^ kept_b, "kept files must belong to one single clip: {left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn migrate_legacy_wavs_once_and_trim_under_limit() {
+        let d = tmp("migrate-wav");
+        std::fs::create_dir_all(&d).unwrap();
+        // 写入旧版 .wav（硬链接对）和 .mp3
+        let wav = tests_support::tiny_wav();
+        write_cache_in(&d, "old1", "Told1", &wav);
+        write_cache_in(&d, "old2", "Told2", &wav);
+        let mp3 = crate::assets::get("voice/hakimi-voice.mp3").unwrap();
+        write_cache_in(&d, "keep1", "Tkeep1", mp3);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_cache_in(&d, "keep2", "Tkeep2", mp3);
+
+        // 限制只放得下 1 份 mp3
+        let limit = mp3.len() as u64 + 128;
+        maintain_cache_in(&d, 100, limit);
+        assert!(d.join(WAV_MIGRATION_MARKER).is_file());
+        assert!(!d.join("old1.wav").exists() && !d.join("Told1.wav").exists());
+        assert!(!d.join("old2.wav").exists() && !d.join("Told2.wav").exists());
+        assert!(!d.join("keep1.mp3").exists() && d.join("keep2.mp3").exists() && d.join("Tkeep2.mp3").exists());
+
+        // 迁移后新写的流式 .wav 不会被再次删掉
+        write_cache_in(&d, "newstream", "Tnewstream", &wav);
+        maintain_cache_in(&d, 100, mp3.len() as u64 + wav.len() as u64 + 1024);
+        assert!(d.join("newstream.wav").exists() && d.join("Tnewstream.wav").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
