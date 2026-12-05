@@ -19,27 +19,69 @@ const PROBE_MS: u64 = 2000;
 thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(0) };
     static LAST_FS: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+    static LAST_LOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 纯函数：当前是否应该完全停掉帧定时器（只留提醒/番茄钟/备忘等低频唤醒）
+pub fn should_pause_frames(visible: bool, fullscreen: bool, locked: bool, suspended: bool) -> bool {
+    !visible || fullscreen || locked || suspended
+}
+
+/// 最近一次探测到的全屏状态
+pub fn is_fullscreen_cached() -> bool {
+    LAST_FS.with(|c| c.get().1)
+}
+
+/// 最近一次探测到的锁屏 / 安全桌面状态
+pub fn is_locked_cached() -> bool {
+    LAST_LOCKED.with(|c| c.get())
+}
+
+/// 通过 OpenInputDesktop 判断是否处于 Windows 锁屏 / UAC 安全桌面（不会在普通无焦点桌面误判）
+fn is_workstation_locked() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
+    // SAFETY: OpenInputDesktop 返回有效桌面句柄时立即 CloseDesktop 释放
+    unsafe {
+        match OpenInputDesktop(
+            windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+            false,
+            windows::Win32::System::StationsAndDesktops::DESKTOP_SWITCHDESKTOP,
+        ) {
+            Ok(h) => {
+                let _ = CloseDesktop(h);
+                false
+            }
+            Err(_) => true,
+        }
+    }
 }
 
 /// tick 里调用：到点了就探测一次并更新 render::live 的省电标志
 pub fn maybe_probe(now: u64, pet: HWND) {
     if NEXT.with(|n| n.get()) > now { return; }
     NEXT.with(|n| n.set(now + PROBE_MS));
-    let (low, fs) = probe(pet);
+    let (low, fs, locked) = probe(pet);
     LAST_FS.with(|c| c.set((now, fs)));
+    LAST_LOCKED.with(|c| c.set(locked));
     crate::render::live::set_low_power(low);
 }
 
-fn probe(pet: HWND) -> (bool, bool) {
+fn probe(pet: HWND) -> (bool, bool, bool) {
+    let locked = is_workstation_locked();
     unsafe {
         let fg = GetForegroundWindow();
-        let fs = !fg.is_invalid() && fg != pet && is_fullscreen(fg, pet);
-        if !IsWindowVisible(pet).as_bool() || IsIconic(pet).as_bool() { return (true, fs); }
-        // 锁屏 / UAC 安全桌面时拿不到前台窗口
-        if fg.is_invalid() { return (true, false); }
-        if fs { return (true, true); }
+        let fs = !locked && !fg.is_invalid() && fg != pet && is_fullscreen(fg, pet);
+        if !IsWindowVisible(pet).as_bool() || IsIconic(pet).as_bool() {
+            return (true, fs, locked);
+        }
+        if locked || fg.is_invalid() {
+            return (true, false, locked);
+        }
+        if fs {
+            return (true, true, false);
+        }
     }
-    (on_battery(), false)
+    (on_battery(), false, false)
 }
 
 /// 前台窗口盖住了她所在的整个显示器（不是任务栏/桌面，也不误判自动隐藏任务栏下的普通最大化窗口）。
@@ -103,5 +145,14 @@ mod tests {
         // 最大化（让出任务栏）不算全屏
         assert!(!covers(&RECT { left: -8, top: -8, right: 2568, bottom: 1392 }, &m));
         assert!(!covers(&RECT { left: 100, top: 100, right: 900, bottom: 700 }, &m));
+    }
+
+    #[test]
+    fn pauses_frames_when_hidden_fullscreen_locked_or_suspended() {
+        assert!(!should_pause_frames(true, false, false, false));
+        assert!(should_pause_frames(false, false, false, false));
+        assert!(should_pause_frames(true, true, false, false));
+        assert!(should_pause_frames(true, false, true, false));
+        assert!(should_pause_frames(true, false, false, true));
     }
 }

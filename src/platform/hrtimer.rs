@@ -44,6 +44,15 @@ pub fn handle() -> Option<HANDLE> {
     (v != 0).then_some(HANDLE(v as *mut _))
 }
 
+/// 取消已挂起的高精度定时器（隐藏/全屏/锁屏/睡眠等无须高帧唤醒时调用）
+pub fn cancel() {
+    let Some(h) = handle() else { return };
+    // SAFETY: h 由 CreateWaitableTimerExW 创建且在 close() 前有效
+    unsafe {
+        let _ = CancelWaitableTimer(h);
+    }
+}
+
 /// 和 SetTimer 同时调：短间隔挂高精度定时器，长间隔把它取消
 pub fn arm(ms: u32) {
     let Some(h) = handle() else { return };
