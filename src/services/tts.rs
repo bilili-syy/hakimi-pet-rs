@@ -1124,16 +1124,10 @@ mod tests {
         let hits = obj.keys().filter(|k| bundled(&t, &clean(k)).is_some()).count();
         assert_eq!(hits, obj.len(), "every lines.json entry must have a matching .ogg");
         assert!(hits >= 370, "only {hits} bundled lines");
-        // 抽样校验新增台词也能正常解码
-        for sample in [
-            "诶嘿～被哈基米电到了没有喵？",
-            "吸溜……突然好想吃烤小鱼干喵",
-            "好耶——！给主人举爪爪打 call 喵！",
-            "小鱼干！哈基米来啦——",
-            "逗猫棒！哈基米要抓住它喵！",
-        ] {
-            let bytes = bundled(&t, &clean(sample)).expect(sample);
-            assert!(super::super::audio::can_decode(bytes), "cannot decode {sample}");
+        // 校验全部内置台词 .ogg 均能正常解码
+        for k in obj.keys() {
+            let bytes = bundled(&t, &clean(k)).expect(k);
+            assert!(super::super::audio::can_decode(bytes), "cannot decode {k}");
         }
         let mut preset = t.clone();
         preset.mode = "preset".into();
