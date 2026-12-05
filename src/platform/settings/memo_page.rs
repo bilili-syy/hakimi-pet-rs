@@ -2,6 +2,36 @@
 use super::*;
 
 impl Dlg {
+    pub(super) fn memo_build(&mut self) {
+        let p = 4;
+        self.title(p, "备忘录");
+        self.hint(p, "改动马上生效（双击条目=完成，按 Del=删除）。聊天里说「提醒我…」也能加。", [X0, 44.0, W - X0 - 16.0, 20.0]);
+        let mw = W - X0 - 16.0;
+        let list = self.add(p, w!("LISTBOX"), "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 0, ID_MEMO_LIST, [X0 + 6.0, 72.0, mw - 10.0, 164.0]);
+        self.frames.push(([X0, 68.0, mw, 172.0], list, p));
+        self.label(p, "内容", [X0, 252.0, LW, 26.0]);
+        let t = self.edit(p, ID_MEMO_TEXT, 0, [FX, 252.0, FW, 26.0]);
+        send(t, EM_LIMITTEXT, 200, 0);
+        cue(t, "比如：喝水、开会、给妈妈打电话");
+        self.label(p, "日期", [X0, 288.0, LW, 26.0]);
+        let d = self.edit(p, ID_MEMO_DATE, 0, [FX, 288.0, 120.0, 26.0]);
+        cue(d, "今天 / 11-21");
+        self.label(p, "时间", [FX + 132.0, 288.0, 40.0, 26.0]);
+        let tm = self.edit(p, ID_MEMO_TIME, 0, [FX + 172.0, 288.0, FW - 172.0, 26.0]);
+        cue(tm, "18:00");
+        self.label(p, "重复", [X0, 324.0, LW, 26.0]);
+        let rp = self.combo(p, ID_MEMO_REPEAT, false, [FX, 324.0, 120.0, 0.0]);
+        combo_fill(rp, &REPEATS.map(|x| x.1));
+        combo_set(rp, 0);
+        self.hint(p, "时间空着 = 不提醒", [FX + 132.0, 328.0, FW - 132.0, 22.0]);
+        let bw = (mw - 30.0) / 4.0;
+        for (i, (id, s)) in [(ID_MEMO_NEW, "新建"), (ID_MEMO_SAVE, "添加这条"), (ID_MEMO_DONE, "完成"), (ID_MEMO_DEL, "删除")].into_iter().enumerate() {
+            self.button(p, id, s, 0, [X0 + i as f32 * (bw + 10.0), 366.0, bw, 30.0]);
+        }
+        self.button(p, ID_MEMO_CLEAR, "清空已完成", 0, [X0, 406.0, 110.0, 30.0]);
+        self.add(p, w!("STATIC"), "", 0, 0, ID_MEMO_MSG, [X0 + 118.0, 408.0, mw - 118.0, 42.0]);
+    }
+
     pub(super) fn memo_refresh(&mut self) {
         use crate::core::memo as store;
         self.memo_ver = store::version();
@@ -142,6 +172,35 @@ impl Dlg {
 pub(super) fn memo_save_ui(hwnd: HWND) {
     if let Some(Err(e)) = with(|d| d.memo_save()) {
         msgbox(hwnd, &e, MB_OK | MB_ICONWARNING);
+    }
+}
+
+pub(super) fn memo_done_selected(hwnd: HWND) {
+    if let Some(Some(id)) = with(|d| d.memo_sel) {
+        // 走菜单同一条路：她会说一句「划掉啦」；50ms 后立刻刷新列表免得等 1 秒
+        menu(&format!("memo:done:{id}"));
+        with(|d| {
+            d.memo_clear_form();
+            d.memo_msg("✔ 划掉啦");
+        });
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 2, 50, None);
+        }
+    }
+}
+
+pub(super) fn memo_del_selected(hwnd: HWND) {
+    if let Some(Some(id)) = with(|d| d.memo_sel)
+        && msgbox(hwnd, "删掉这条备忘吗？", MB_YESNO | MB_ICONQUESTION) == IDYES.0
+    {
+        menu(&format!("memo:del:{id}"));
+        with(|d| {
+            d.memo_clear_form();
+            d.memo_msg("已删除");
+        });
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 2, 50, None);
+        }
     }
 }
 
