@@ -10,14 +10,27 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey, VK_ESCAPE, VK_RETURN,
+    GetFocus, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SetFocus,
+    UnregisterHotKey, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 /// WM_HOTKEY 的 id
 pub const HOTKEY_ID: i32 = 0x4B48;
-const VK_K: u32 = 0x4B;
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+K";
+pub const HOTKEY_OFF_LABEL: &str = "关闭（仅菜单）";
+pub const HOTKEY_PRESETS: [(&str, &str); 7] = [
+    ("Ctrl+Alt+K", "Ctrl+Alt+K"),
+    ("Ctrl+Alt+R", "Ctrl+Alt+R"),
+    ("Ctrl+Alt+S", "Ctrl+Alt+S"),
+    ("Ctrl+Shift+K", "Ctrl+Shift+K"),
+    ("Alt+Shift+K", "Alt+Shift+K"),
+    ("Ctrl+Alt+F9", "Ctrl+Alt+F9"),
+    ("", HOTKEY_OFF_LABEL),
+];
+/// 气泡中用于识别「点气泡打开设置常规页改键」的关键词
+pub const CONFLICT_HINT_MARKER: &str = "换一个键";
 /// 发给模型的图最长边
 const MAX_W: u32 = 1024;
 const MAX_H: u32 = 768;
@@ -45,7 +58,8 @@ const ACCENT_DOWN: COLORREF = rgb(0xdc, 0x8c, 0x10);
 const BTN: COLORREF = rgb(0xff, 0xf1, 0xdc);
 const BTN_DOWN: COLORREF = rgb(0xf6, 0xe0, 0xc2);
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static REGISTERED_COMBO: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+static LAST_CONFLICT_SPEC: Mutex<Option<String>> = Mutex::new(None);
 static HOTKEY_CONFLICT: AtomicBool = AtomicBool::new(false);
 static DLG_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -166,39 +180,161 @@ fn recorder_running() -> bool {
     }
 }
 
-/// Ctrl+Alt+K 热键是否注册失败（被别的程序占了）
+/// 判断热键字符串是否表示「关闭全局热键」
+pub fn is_hotkey_off(spec: &str) -> bool {
+    let s = spec.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s == "关闭"
+        || s == HOTKEY_OFF_LABEL
+        || s.starts_with("关闭（")
+}
+
+/// 解析热键字符串（如 `"Ctrl+Alt+K"`、`"Alt+Shift+F9"`）。
+/// 返回 `Some((modifiers_with_norepeat, vk, canonical_label))`；关闭或非法格式返回 `None`。
+pub fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32, String)> {
+    if is_hotkey_off(spec) {
+        return None;
+    }
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_win = false;
+    let mut key: Option<(u32, String)> = None;
+
+    for raw in spec.split('+') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let up = tok.to_ascii_uppercase();
+        match up.as_str() {
+            "CTRL" | "CONTROL" => {
+                has_ctrl = true;
+                mods |= MOD_CONTROL;
+            }
+            "ALT" => {
+                has_alt = true;
+                mods |= MOD_ALT;
+            }
+            "SHIFT" => {
+                has_shift = true;
+                mods |= MOD_SHIFT;
+            }
+            "WIN" | "SUPER" | "META" => {
+                has_win = true;
+                mods |= MOD_WIN;
+            }
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                let parsed = if up.len() == 1 {
+                    let b = up.as_bytes()[0];
+                    if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                        Some((b as u32, up))
+                    } else {
+                        None
+                    }
+                } else if let Some(rest) = up.strip_prefix('F') {
+                    let n = rest.parse::<u32>().ok()?;
+                    (1..=12).contains(&n).then(|| (0x70 + n - 1, format!("F{n}")))
+                } else {
+                    None
+                }?;
+                key = Some(parsed);
+            }
+        }
+    }
+
+    let (vk, key_label) = key?;
+    let is_fn = (0x70..=0x7B).contains(&vk);
+    if mods.0 == 0 && !is_fn {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(5);
+    if has_ctrl { parts.push("Ctrl"); }
+    if has_alt { parts.push("Alt"); }
+    if has_shift { parts.push("Shift"); }
+    if has_win { parts.push("Win"); }
+    parts.push(&key_label);
+    Some((mods | MOD_NOREPEAT, vk, parts.join("+")))
+}
+
+/// 校验并规范化设置窗口输入的热键字符串：
+/// - 关闭/留空 → `Some("")`
+/// - 合法组合 → `Some("Ctrl+Alt+K")`
+/// - 非法文本 → `None`
+pub fn normalize_hotkey(spec: &str) -> Option<String> {
+    if is_hotkey_off(spec) {
+        return Some(String::new());
+    }
+    parse_hotkey(spec).map(|(_, _, label)| label)
+}
+
+/// 当前配置生效的热键显示文本（若设为关闭则返回 `None`）
+pub fn active_hotkey_label() -> Option<String> {
+    let spec = crate::core::config::get().roast_hotkey;
+    parse_hotkey(&spec).map(|(_, _, label)| label)
+}
+
+/// 热键冲突时的气泡提示文案（含点击改键提示）
+pub fn conflict_bubble_text(label: &str) -> String {
+    format!("看屏吐槽热键 {label} 被别的软件占用了喵～点这个气泡去设置{CONFLICT_HINT_MARKER}（或改「关闭」）")
+}
+
+/// 看屏吐槽热键是否注册失败（被别的程序占了）
 pub fn hotkey_conflict() -> bool {
     HOTKEY_CONFLICT.load(Ordering::Relaxed)
 }
 
-/// 按设置注册/注销 Ctrl+Alt+K（启动时、设置重新读取后调）
+/// 按设置注册/更新/注销看屏吐槽全局热键（启动时、设置重新读取后调）。
+/// 若目标热键注册失败，记录日志并向宠物发一条可点击改键的气泡提示（同一冲突不重复刷屏）。
 pub fn sync_hotkey(hwnd: HWND) {
-    let want = crate::core::config::get().screen_roast;
-    if want && REGISTERED.load(Ordering::Relaxed) {
+    let cfg = crate::core::config::get();
+    let want = if cfg.screen_roast { parse_hotkey(&cfg.roast_hotkey) } else { None };
+    let want_pair = want.as_ref().map(|(m, vk, _)| (m.0, *vk));
+
+    let cur_pair = *REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner());
+    if want_pair == cur_pair {
+        if want_pair.is_none() {
+            HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
+            *LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         return;
     }
-    if !want && !REGISTERED.load(Ordering::Relaxed) {
-        HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
-        return;
-    }
+
     // SAFETY: hwnd 是主窗口
     unsafe {
-        if want {
-            match RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_K) {
+        if cur_pair.is_some() {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+            *REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        match want {
+            Some((mods, vk, label)) => match RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk) {
                 Ok(()) => {
-                    REGISTERED.store(true, Ordering::Relaxed);
+                    *REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner()) = Some((mods.0, vk));
                     HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
+                    *LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 Err(e) => {
-                    REGISTERED.store(false, Ordering::Relaxed);
+                    *REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     HOTKEY_CONFLICT.store(true, Ordering::Relaxed);
-                    crate::core::log::log(&format!("roast hotkey Ctrl+Alt+K register failed: {e}"));
+                    crate::core::log::log(&format!("roast hotkey {label} register failed: {e}"));
+                    let mut last = LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.as_deref() != Some(label.as_str()) {
+                        *last = Some(label.clone());
+                        drop(last);
+                        super::post_event(AppEvent::RoastNote(conflict_bubble_text(&label)));
+                    }
                 }
+            },
+            None => {
+                HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
+                *LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-        } else {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-            REGISTERED.store(false, Ordering::Relaxed);
-            HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -207,7 +343,8 @@ pub fn sync_hotkey(hwnd: HWND) {
 pub fn shutdown(hwnd: HWND) {
     close_existing();
     HOTKEY_CONFLICT.store(false, Ordering::Relaxed);
-    if REGISTERED.swap(false, Ordering::Relaxed) {
+    *LAST_CONFLICT_SPEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if REGISTERED_COMBO.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
         }
@@ -826,5 +963,38 @@ mod tests {
         assert!(w <= 440 && h <= 280 && (w == 440 || h == 280));
         let (w, h) = thumb_size(1024, 512, 1.5);
         assert!(w <= 660 && h <= 420);
+    }
+
+    #[test]
+    fn hotkey_parsing_and_normalization() {
+        let (m, vk, lbl) = parse_hotkey("ctrl + alt + k").unwrap();
+        assert_eq!(m, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT);
+        assert_eq!(vk, b'K' as u32);
+        assert_eq!(lbl, "Ctrl+Alt+K");
+
+        let (m2, vk2, lbl2) = parse_hotkey("Shift+Alt+f9").unwrap();
+        assert_eq!(m2, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT);
+        assert_eq!(vk2, 0x70 + 8);
+        assert_eq!(lbl2, "Alt+Shift+F9");
+
+        // 单独 F 键允许，单独普通字母拒绝
+        assert_eq!(normalize_hotkey("f9").as_deref(), Some("F9"));
+        assert_eq!(normalize_hotkey("K"), None);
+        assert_eq!(normalize_hotkey("Ctrl+"), None);
+        assert_eq!(normalize_hotkey("Ctrl+Alt+F13"), None);
+
+        // 关闭语义全部规范为空串
+        for off in ["", "off", "NONE", "关闭", HOTKEY_OFF_LABEL] {
+            assert_eq!(normalize_hotkey(off).as_deref(), Some(""));
+            assert!(parse_hotkey(off).is_none());
+        }
+
+        // 所有预设都能合法解析或明确为关闭
+        for &(val, label) in &HOTKEY_PRESETS {
+            assert!(normalize_hotkey(val).is_some(), "preset {val} invalid");
+            assert!(normalize_hotkey(label).is_some(), "preset label {label} invalid");
+        }
+
+        assert!(conflict_bubble_text("Ctrl+Alt+K").contains(CONFLICT_HINT_MARKER));
     }
 }

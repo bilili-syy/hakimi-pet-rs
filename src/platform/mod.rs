@@ -19,7 +19,7 @@ mod perch;
 mod power;
 mod quick_panel;
 mod report;
-mod roast;
+pub(crate) mod roast;
 mod sense;
 mod settings;
 mod sys;
