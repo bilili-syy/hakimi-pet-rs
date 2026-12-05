@@ -332,7 +332,7 @@ impl Behavior {
         let existed = saved.is_some();
         let (stats, away) = Stats::load(saved);
         let cfg = crate::core::config::get();
-        let mut b = Self::with(tx, stats, existed, away, cfg.costume, cfg.outfit, true);
+        let mut b = Self::with(tx, stats, existed, away, cfg.costume.clone(), cfg.outfit.clone(), true);
         // 角色包：扫描 skins 目录，按 save.json 的 skin 字段选中（只读清单，图片用到才解码）
         crate::core::skin::init(&crate::core::skin::saved_id(&b.stats.data.extra));
         b.save();

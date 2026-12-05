@@ -501,7 +501,8 @@ unsafe fn paint(hwnd: HWND) {
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
         aa_round(mem_dc, full, 13.0 * s, BG, BG, Some((BORDER, (1.5 * s).max(1.0))));
 
-        let tts = config::get().tts;
+        let cfg = config::get();
+        let tts = &cfg.tts;
         let muted = tts.muted;
         let v_pct = tts.voice_pct();
         let m_pct = tts.music_pct();

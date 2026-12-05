@@ -505,7 +505,7 @@ pub fn speak_prefetch(tx: &EventSender, token: u64, text: String, mood: Option<V
 }
 
 fn speak_inner(tx: &EventSender, token: u64, text: String, mood: Option<VoiceMood>, kind: SpeakKind, prefetch: bool) {
-    let t = crate::core::skin::effective_tts(crate::core::config::get().tts);
+    let t = crate::core::skin::effective_tts(crate::core::config::get().tts.clone());
     lat::begin(token);
     let (seq, old) = {
         let mut st = state();
@@ -595,7 +595,7 @@ fn worker() {
                         // 在锁外读配置，避免持有 STATE 锁期间触发磁盘 I/O
                         drop(st);
                         let cfg = crate::core::config::get();
-                        let t = crate::core::skin::effective_tts(cfg.tts);
+                        let t = crate::core::skin::effective_tts(cfg.tts.clone());
                         st = state();
                         if let Some(job) = st.fg.take() {
                             st.last_fg = Some(Instant::now());

@@ -276,8 +276,8 @@ pub fn normalize_hotkey(spec: &str) -> Option<String> {
 
 /// 当前配置生效的热键显示文本（若设为关闭则返回 `None`）
 pub fn active_hotkey_label() -> Option<String> {
-    let spec = crate::core::config::get().roast_hotkey;
-    parse_hotkey(&spec).map(|(_, _, label)| label)
+    let cfg = crate::core::config::get();
+    parse_hotkey(&cfg.roast_hotkey).map(|(_, _, label)| label)
 }
 
 /// 热键冲突时的气泡提示文案（含点击改键提示）

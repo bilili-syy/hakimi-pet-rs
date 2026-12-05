@@ -1387,10 +1387,11 @@ impl Plat {
             }
             if watch_due {
                 self.watch_next = Some(now + watch::STEP as u64 * 1000);
-                let cfg = crate::core::config::get().moyu;
+                let full = crate::core::config::get();
+                let cfg = &full.moyu;
                 if cfg.enabled {
                     let sample = watch::sample();
-                    if let Some(ev) = self.sup.on_sample(&sample, &cfg, self.pomodoro.is_some(), lt.day_key()) {
+                    if let Some(ev) = self.sup.on_sample(&sample, cfg, self.pomodoro.is_some(), lt.day_key()) {
                         let (kind, level, minutes) = match &ev {
                             crate::types::MoyuEv::Nag { level, minutes, .. } => ("nag", *level, *minutes),
                             crate::types::MoyuEv::Back { minutes } => ("back", 0, *minutes),
