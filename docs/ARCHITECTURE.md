@@ -32,18 +32,28 @@ src/
     usage.rs              每日云端 Token / TTS 字数消耗统计与每日上限
     session.rs            单次会话活跃/互动摘要（供周报与状态展示）
   platform/               Win32 窗口、系统集成与原生交互 UI
-    mod.rs                主窗口消息循环、DIB/UpdateLayeredWindow、定时器与命令执行
+    mod.rs                主窗口入口、共享状态与消息泵
+    win.rs                高频 Win32 调用安全封装（集中收口 unsafe）
+    window.rs             主窗口创建、DIB/UpdateLayeredWindow 贴图与多屏 DPI
+    timer.rs              rearm/hrtimer/唤醒源调度、物理步进、爬窗与小道具
+    input.rs              主窗口 wndproc、鼠标/拖拽/滚轮/拖入角色包/热键/电源消息
+    commands.rs           WinCmd 执行、菜单后置动作、更新检查弹窗与角色包导入
     hrtimer.rs            高精度可等待定时器封装
     ipc.rs                单实例互斥锁与 `--event` 命名管道 / 窗口消息转发
     menu.rs               数据驱动右键/托盘菜单表（MENU）与动态状态函数
-    quick_panel.rs        自定义自绘右键快捷面板（换装/互动/音量/工具一屏直达）
+    quick_panel/          自定义自绘右键快捷面板（mod / paint / events）
     panel_icons.rs        快捷面板矢量图标绘制
     volume.rs             独立迷你音量调节浮窗（语音/伴奏滑块 + 静音）
     chat.rs               自绘聊天输入框（Esc 取消、回车发送、防焦点劫持）
     roast.rs              看屏吐槽（可自定义全局热键、冲突冒泡提示、内存截图与缩略图确认）
     tool_confirm.rs       聊天「打开本机程序」白名单二次确认对话框
     settings/             原生 Win32 设置窗口（comctl32 v6 ActCtx，按需创建/销毁）
-      mod.rs              窗口主控与 AI / 语音 / 常规页
+      mod.rs              窗口生命周期、布局与保存主控
+      controls.rs         Win32 控件常量、配色常量与轻量控件读写封装
+      wndproc.rs          消息处理与控件命令分发
+      ai_page.rs          AI 聊天页（预设、模型列表与测试连接）
+      voice_page.rs       语音页（声线、双滑块音量与试听）
+      general_page.rs     常规页（热键、编码助手、旧版残留清理与检查更新）
       logic.rs            服务商预设、模型检测与字段校验纯逻辑
       memo_page.rs        备忘录管理页
       report_page.rs      每周陪伴报告预览与导出页
@@ -66,7 +76,7 @@ src/
     emotion.rs            AI 回复情绪标签提取（含流式 TagStream）与关键词兜底
     mind.rs               聊天长期记忆后台提取与每日主动关心
     memo_parse.rs         中文自然语言备忘时间解析（本地规则优先，复杂表达回退 AI）
-    tts.rs                MiMo（clone / preset / design 流式 SSE）+ 本机 GPT-SoVITS + 缓存管理
+    tts/                  MiMo（mimo / stream SSE）+ sovits + cache（硬链接去重/旧 WAV 迁移）+ latency
     audio.rs              rodio 混音播放、流式 PCM 播放、实时嘴型 RMS 采样与音乐压低
     livebeat.rs           系统音频回环捕获与实时节拍检测
     songs.rs              songs 文件夹本地音乐扫描与筛选
