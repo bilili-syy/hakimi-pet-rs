@@ -242,3 +242,167 @@ pub fn nearest_scale(s: f32) -> usize {
         .unwrap_or(2)
 }
 
+/// 只比较设置窗口管的字段（菜单开关等别处改的不算「有改动」）
+pub(super) fn differs(a: &Config, b: &Config) -> bool {
+    let pick = |c: &Config| {
+        let voice = if c.tts.voice.trim().is_empty() { "冰糖" } else { c.tts.voice.trim() };
+        let sovits_url = if c.tts.sovits_url.trim().is_empty() { "http://127.0.0.1:9880" } else { c.tts.sovits_url.trim() };
+        (
+            c.provider.clone(),
+            c.api_key.clone(),
+            c.base_url.clone(),
+            c.model.clone(),
+            c.proxy.clone(),
+            c.user_name.clone(),
+            (
+                c.tts.enabled,
+                c.tts.chat_voice_reply,
+                c.tts.speak.clone(),
+                c.tts.api_key.clone(),
+                c.tts.mode.clone(),
+                voice.to_string(),
+                c.tts.style.clone(),
+                sovits_url.to_string(),
+            ),
+            (
+                (c.tts.volume * 100.0).round() as i32,
+                (c.tts.music_volume * 100.0).round() as i32,
+                c.tts.muted,
+                (c.scale * 100.0).round() as i32,
+                crate::core::config::clamp_fps(c.fps),
+            ),
+            (c.weather_city.clone(), c.birthday.clone()),
+            (c.moyu.enabled, c.moyu.minutes, c.moyu.pomodoro_minutes, c.reminders.water, c.reminders.stand_up),
+            c.reminders.off_work.clone(),
+            (c.fullscreen_hide, c.daily_food_cap, c.screen_roast, c.roast_hotkey.clone(), c.stream_privacy),
+        )
+    };
+    pick(a) != pick(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memo_when() {
+        let now = Dt::new(2026, 11, 20, 21, 0).unwrap(); // 周五
+        let n = Repeat::None;
+        let at = |y, mo, d, h, mi| Ok(Some(Dt::new(y, mo, d, h, mi).unwrap()));
+        assert_eq!(parse_when("", "", n, now), Ok(None));
+        assert_eq!(parse_when("", "22:30", n, now), at(2026, 11, 20, 22, 30));
+        assert_eq!(parse_when("今天", "8:00", n, now), at(2026, 11, 21, 8, 0));
+        assert_eq!(parse_when("明天", "9点半", n, now), at(2026, 11, 21, 9, 30));
+        assert_eq!(parse_when("11-25", "18：00", n, now), at(2026, 11, 25, 18, 0));
+        assert_eq!(parse_when("1/3", "18点", n, now), at(2027, 1, 3, 18, 0));
+        assert_eq!(parse_when("2026年12月1日", "7:05", n, now), at(2026, 12, 1, 7, 5));
+        assert!(parse_when("2026-11-20", "20:00", n, now).is_err());
+        assert_eq!(parse_when("2026-11-20", "20:00", Repeat::Daily, now), at(2026, 11, 21, 20, 0));
+        assert_eq!(parse_when("", "9:00", Repeat::Workday, now), at(2026, 11, 23, 9, 0));
+        assert!(parse_when("明天", "", n, now).is_err());
+        assert!(parse_when("", "25:00", n, now).is_err());
+        assert!(parse_when("2-30", "10:00", n, now).is_err());
+        assert_eq!(parse_hm("18"), Some((18, 0)));
+    }
+
+    #[test]
+    fn presets_sane() {
+        assert_eq!(PRESETS[0].provider, "gemini");
+        assert_eq!(PRESETS[CUSTOM].key_url, "");
+        for p in PRESETS {
+            assert!(p.provider == "gemini" || p.provider == "openai");
+            if !p.key_url.is_empty() {
+                assert!(p.key_url.starts_with("https://"), "{}", p.name);
+            }
+            if p.provider == "openai" && !p.base.is_empty() {
+                assert!(p.base.starts_with("https://") || crate::core::config::is_local_url(p.base), "{}", p.name);
+                assert!(!p.base.ends_with('/'));
+            }
+            if p.key_url.is_empty() {
+                assert!(p.models.is_empty() && !p.note.is_empty());
+            } else {
+                assert!(!p.models.is_empty(), "{}", p.name);
+            }
+        }
+        // 默认配置的模型在 Gemini 预设里
+        assert!(PRESETS[0].models.contains(&Config::default().model.as_str()));
+        assert!(MIMO_KEY_URL.starts_with("https://platform.xiaomimimo.com/"));
+    }
+
+    #[test]
+    fn detect() {
+        assert_eq!(detect_preset("gemini", ""), 0);
+        assert_eq!(detect_preset("whatever", "https://x"), 0);
+        assert_eq!(PRESETS[detect_preset("openai", "")].name, "OpenAI");
+        assert_eq!(PRESETS[detect_preset("openai", "https://api.deepseek.com/v1/")].name, "DeepSeek（深度求索）");
+        assert_eq!(PRESETS[detect_preset("openai", " HTTPS://open.bigmodel.cn/api/paas/v4 ")].name, "智谱 GLM");
+        assert_eq!(detect_preset("openai", "https://my.proxy/v1"), CUSTOM);
+        // 每个预设存了再读能认回自己
+        for (i, p) in PRESETS.iter().enumerate().take(CUSTOM) {
+            assert_eq!(detect_preset(p.provider, p.base), i, "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn base_switching() {
+        let ds = PRESETS.iter().position(|p| p.base.contains("deepseek")).unwrap();
+        assert_eq!(switch_base(0, ds, ""), "https://api.deepseek.com/v1");
+        assert_eq!(switch_base(ds, 0, "https://api.deepseek.com/v1"), "");
+        assert_eq!(switch_base(ds, CUSTOM, "https://api.deepseek.com/v1"), "");
+        assert_eq!(switch_base(CUSTOM, CUSTOM, " https://my/v1 "), "https://my/v1");
+        assert_eq!(switch_base(0, CUSTOM, "https://relay.example/v1beta"), "https://relay.example/v1beta");
+    }
+
+    #[test]
+    fn validation() {
+        assert!(validate_ai(CUSTOM, "", "m").is_some());
+        assert!(validate_ai(CUSTOM, "api.x.com/v1", "m").is_some());
+        assert!(validate_ai(CUSTOM, "https://api.x.com/v1", "m").is_none());
+        assert!(validate_ai(0, "", "").is_some());
+        assert!(validate_ai(0, "", "gemini-2.5-flash").is_none());
+        assert_eq!(parse_cap(""), Some(0));
+        assert_eq!(parse_cap("20万"), Some(200_000));
+        assert_eq!(parse_cap("1.5万"), Some(15_000));
+        assert_eq!(parse_cap("200k"), Some(200_000));
+        assert_eq!(parse_cap("200,000"), Some(200_000));
+        assert_eq!(parse_cap("abc"), None);
+        assert_eq!(parse_cap("-5"), None);
+        assert_eq!(cap_text(0), "");
+        assert_eq!(cap_text(200_000), "20万");
+        assert_eq!(cap_text(12_345), "12345");
+        assert_eq!(parse_minutes("45", 1440), Some(45));
+        assert_eq!(parse_minutes(" ", 1440), Some(0));
+        assert_eq!(parse_minutes("-1", 1440), None);
+        assert_eq!(parse_minutes("99999", 1440), None);
+        assert_eq!(parse_clock("18:00").as_deref(), Some("18:00"));
+        assert_eq!(parse_clock("8：5").as_deref(), Some("08:05"));
+        assert_eq!(parse_clock("").as_deref(), Some(""));
+        assert_eq!(parse_clock("0").as_deref(), Some(""));
+        assert_eq!(parse_clock("25:00"), None);
+        assert_eq!(parse_clock("six"), None);
+        assert_eq!(nearest_scale(1.0), 2);
+        assert_eq!(nearest_scale(1.45), 4);
+        assert_eq!(nearest_scale(0.1), 0);
+    }
+
+    #[test]
+    fn differs_only_counts_settings_fields() {
+        let a = Config::default();
+        let mut b = a.clone();
+        b.costume = "maid".into(); // 菜单里改的，不算
+        b.extra.insert("x".into(), serde_json::Value::Bool(true));
+        assert!(!differs(&a, &b));
+        b.tts.volume = 0.5;
+        assert!(differs(&a, &b));
+        let mut c = a.clone();
+        assert!(c.fullscreen_hide, "默认全屏自动隐藏");
+        assert!(!c.screen_roast, "看屏吐槽默认关");
+        assert!(c.stream_privacy, "录屏/直播隐私保护默认开");
+        c.fullscreen_hide = false;
+        assert!(differs(&a, &c));
+        let mut sp = a.clone();
+        sp.stream_privacy = false;
+        assert!(differs(&a, &sp));
+    }
+}
+
