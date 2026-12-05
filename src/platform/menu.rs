@@ -11,9 +11,7 @@ use crate::types::MenuAction;
 use std::cell::{Cell, RefCell};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, KillTimer, PostMessageW, SetTimer};
 
 pub const OUTFITS: [(&str, &str); 1] = [("glasses", "👓 圆眼镜")];
 /// 托盘左键单击的伪菜单 id
@@ -296,9 +294,7 @@ static SUPPRESS_NEXT_TRAY_UP: std::sync::atomic::AtomicBool = std::sync::atomic:
 pub(crate) fn push_id(id: String) {
     MENU_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(id);
     if let Some(h) = main_hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_MENU, WPARAM(0), LPARAM(0));
-        }
+        super::win::post_message(h, WM_APP_MENU, 0, 0);
     }
 }
 
@@ -383,9 +379,9 @@ pub fn init() {
                     return;
                 }
                 if let Some(h) = main_hwnd() {
-                    unsafe {
-                        SetTimer(Some(h), TRAY_CLICK_TIMER, GetDoubleClickTime(), None);
-                    }
+                    // SAFETY: GetDoubleClickTime 无前置条件，只读查询系统双击间隔毫秒数。
+                    let ms = unsafe { GetDoubleClickTime() };
+                    super::win::set_timer(h, TRAY_CLICK_TIMER, ms);
                 }
             }
             // 右键按下：菜单马上要弹出来了，先同步勾选状态（回调就在 UI 线程上）
@@ -396,9 +392,7 @@ pub fn init() {
         TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
             SUPPRESS_NEXT_TRAY_UP.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(h) = main_hwnd() {
-                unsafe {
-                    let _ = KillTimer(Some(h), TRAY_CLICK_TIMER);
-                }
+                super::win::kill_timer(h, TRAY_CLICK_TIMER);
             }
             push_id("settings".into());
         }
@@ -431,9 +425,7 @@ pub fn init() {
 /// 托盘单击的定时器到了（主窗口 WM_TIMER 调）
 pub(crate) fn tray_click_timer() {
     if let Some(h) = main_hwnd() {
-        unsafe {
-            let _ = KillTimer(Some(h), TRAY_CLICK_TIMER);
-        }
+        super::win::kill_timer(h, TRAY_CLICK_TIMER);
     }
     push_id(TRAY_LEFT.into());
 }
@@ -446,7 +438,7 @@ fn ctx_now() -> Ctx {
     Ctx {
         costume: cfg.costume.clone(),
         outfits: cfg.outfit.clone(),
-        visible: main_hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }),
+        visible: main_hwnd().is_some_and(super::win::is_window_visible),
         pomo_left: pomodoro_left(),
         roast_block: super::roast::blocked(),
         roast_conflict: super::roast::hotkey_conflict(),
@@ -502,6 +494,7 @@ pub fn popup() {
     let root = MENUS.with(|m| m.borrow().as_ref().map(|m| m.root.clone()));
     let Some(root) = root else { return };
     POPUP_OPEN.with(|p| p.set(true));
+    // SAFETY: 在 UI 线程中传入当前有效主窗口句柄弹出 muda 上下文菜单。
     unsafe {
         root.show_context_menu_for_hwnd(h.0 as isize, None);
     }

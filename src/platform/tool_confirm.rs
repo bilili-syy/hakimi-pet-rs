@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -56,9 +56,7 @@ pub(crate) fn hwnd() -> Option<HWND> {
 pub fn close_existing() {
     let old = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.dlg);
     if let Some(h) = old {
-        unsafe {
-            let _ = DestroyWindow(h);
-        }
+        super::win::destroy_window(h);
     }
 }
 
@@ -69,20 +67,24 @@ pub fn dialog_message(msg: &MSG) -> bool {
         return false;
     }
     let dlg = HWND(h as *mut _);
+    if !super::win::is_window(dlg) {
+        return false;
+    }
+    // SAFETY: dlg 已通过 is_window 校验为有效确认框句柄，msg 来自主消息循环的有效引用。
     unsafe {
-        if !IsWindow(Some(dlg)).as_bool() || (msg.hwnd != dlg && !IsChild(dlg, msg.hwnd).as_bool()) {
+        if msg.hwnd != dlg && !IsChild(dlg, msg.hwnd).as_bool() {
             return false;
         }
         if msg.message == WM_KEYDOWN {
             if msg.wParam.0 == VK_ESCAPE.0 as usize {
-                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(ID_NO), LPARAM(0));
+                super::win::post_message(dlg, WM_COMMAND, ID_NO, 0);
                 return true;
             }
             if msg.wParam.0 == VK_RETURN.0 as usize {
                 let focus = GetFocus();
                 let no_btn = GetDlgItem(Some(dlg), ID_NO as i32).unwrap_or_default();
                 let cmd = if !no_btn.is_invalid() && focus == no_btn { ID_NO } else { ID_OK };
-                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                super::win::post_message(dlg, WM_COMMAND, cmd, 0);
                 return true;
             }
         }
@@ -128,6 +130,7 @@ fn execute_safe_target(target: &SafeTarget) {
 }
 
 fn dpi_for(hwnd: HWND) -> u32 {
+    // SAFETY: GetDpiForWindow / GetDpiForSystem 均为无副作用只读查询。
     let d = unsafe {
         let wd = if !hwnd.is_invalid() { GetDpiForWindow(hwnd) } else { 0 };
         if wd > 0 { wd } else { GetDpiForSystem() }
@@ -137,30 +140,34 @@ fn dpi_for(hwnd: HWND) -> u32 {
 
 unsafe fn make_fonts(s: f32) -> (HFONT, HFONT, HFONT) {
     let (body_face, bold_face) = super::settings::ui_faces();
-    let mk = |size: f32, weight: i32| unsafe {
+    let mk = |size: f32, weight: i32| {
         let face_name = if weight >= FW_BOLD.0 as i32 { bold_face } else { body_face };
         let fw = super::sys::wide(face_name);
-        CreateFontW(
-            -(size * s).round() as i32,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            PCWSTR(fw.as_ptr()),
-        )
+        // SAFETY: fw 为以 NUL 结尾的 UTF-16 字体名缓冲区，在 CreateFontW 调用期间有效。
+        unsafe {
+            CreateFontW(
+                -(size * s).round() as i32,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FF_DONTCARE.0 as u32,
+                PCWSTR(fw.as_ptr()),
+            )
+        }
     };
     (mk(13.0, FW_NORMAL.0 as i32), mk(17.0, FW_BOLD.0 as i32), mk(14.0, FW_BOLD.0 as i32))
 }
 
 fn fill_solid(hdc: HDC, rc: RECT, c: COLORREF) {
+    // SAFETY: hdc 为有效绘图 DC，临时创建的纯色画刷在 FillRect 完成后立即释放。
     unsafe {
         let b = CreateSolidBrush(c);
         FillRect(hdc, &rc, b);
@@ -181,6 +188,8 @@ fn show_confirm(target: SafeTarget) {
     let btn_w = px(98.0);
     let btn_h = px(32.0);
 
+    // SAFETY: 在 UI 线程中注册并创建打开确认对话框及其子按钮，栈上 RECT/MONITORINFO 按结构体大小初始化，
+    // 字体与图标句柄交由 PENDING 托管并在 WM_NCDESTROY 时释放。
     unsafe {
         let Ok(hinst) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else { return };
         let wc = WNDCLASSEXW {
@@ -262,15 +271,18 @@ fn show_confirm(target: SafeTarget) {
             btn_bold,
             icon,
         });
-        let _ = ShowWindow(dlg, SW_SHOW);
+        super::win::show_window(dlg, SW_SHOW);
         let _ = SetForegroundWindow(dlg);
         if let Ok(b) = ok {
-            let _ = SetFocus(Some(b));
+            super::win::set_focus(b);
         }
     }
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 由 Win32 消息循环在 UI 线程调用，hwnd 为本模块创建的有效确认框；
+    // WM_DRAWITEM/WM_DPICHANGED 中的指针参数由 Win32 保证有效，WM_PAINT 成对调用 BeginPaint/EndPaint，
+    // 字体与图标资源在替换或 WM_NCDESTROY 时释放。
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),

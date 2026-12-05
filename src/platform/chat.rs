@@ -18,8 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT, VK_UP,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -94,6 +93,7 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(owner: HWND, instance: windows::Win32::Foundation::HINSTANCE, scale: f32) -> Option<Self> {
+        // SAFETY: 在 UI 线程中注册静态类名 HakimiPetRsChat、创建宿主与子 Edit 控件、挂载子类回调并创建背景画刷。
         unsafe {
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -134,7 +134,7 @@ impl Chat {
                 None,
             )
             .ok() else {
-                let _ = DestroyWindow(host);
+                super::win::destroy_window(host);
                 return None;
             };
             let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
@@ -150,8 +150,8 @@ impl Chat {
 
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
+        // SAFETY: 先创建新字体并通知 Edit 切换，再释放已替换的旧字体，避免控件持有悬空 HFONT。
         unsafe {
-            // 先创建新字体并 WM_SETFONT，再释放旧字体，避免控件持有悬空 HFONT
             let new_font = CreateFontW(
                 -(12.0 * scale).round() as i32,
                 0,
@@ -192,39 +192,37 @@ impl Chat {
     pub fn open(&mut self) {
         self.visible = true;
         sync_edit(self.host, self.edit);
+        super::win::show_window(self.host, SW_SHOW);
+        // SAFETY: self.host 为本线程刚显示的有效聊天宿主窗口句柄。
         unsafe {
-            let _ = ShowWindow(self.host, SW_SHOW);
             let _ = SetForegroundWindow(self.host);
-            let _ = SetFocus(Some(self.edit));
         }
+        super::win::set_focus(self.edit);
     }
 
     pub fn close(&mut self) {
         self.visible = false;
-        unsafe {
-            let _ = ShowWindow(self.host, SW_HIDE);
-        }
+        super::win::show_window(self.host, SW_HIDE);
     }
 
     /// 宠物整体隐藏/显示时跟着走（不改 visible 标记）
     pub fn show_with_pet(&self, pet_visible: bool) {
         if self.visible {
-            unsafe {
-                let _ = ShowWindow(self.host, if pet_visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
+            super::win::show_window(self.host, if pet_visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
     }
 
     /// 等回复时 on=false：不禁用（那样收不到 Esc），改成只读
     pub fn enable(&self, on: bool) {
         BUSY.store(!on, Ordering::Relaxed);
+        // SAFETY: self.edit 为有效 Edit 控件句柄，EM_SETREADONLY 仅按值传递只读标志。
         unsafe {
             SendMessageW(self.edit, EM_SETREADONLY, Some(WPARAM(!on as usize)), None);
-            if on && self.visible {
-                let _ = SetFocus(Some(self.edit));
-            }
-            let _ = InvalidateRect(Some(self.edit), None, true);
         }
+        if on && self.visible {
+            super::win::set_focus(self.edit);
+        }
+        super::win::invalidate(self.edit, true);
     }
 }
 
@@ -232,8 +230,9 @@ impl Drop for Chat {
     fn drop(&mut self) {
         BG_BRUSH.store(0, Ordering::Relaxed);
         EDIT_HWND.store(0, Ordering::Relaxed);
+        super::win::destroy_window(self.host);
+        // SAFETY: 宿主与子 Edit 已销毁，不再引用 self.font 与 self.bg，可安全释放 GDI 资源。
         unsafe {
-            let _ = DestroyWindow(self.host);
             if !self.font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
             }
@@ -258,32 +257,36 @@ fn place(host: HWND, edit: HWND, s: f32, x: i32, bottom: i32, w: i32, force: boo
     let y = (bottom - h).clamp(wa.top + edge, (wa.bottom - h - edge).max(wa.top + edge));
     let pad_x = (10.0 * s).round() as i32;
     let close_w = (CLOSE_W * s).round() as i32;
+    // SAFETY: host 与 edit 为有效窗口句柄，old 为栈上可写 RECT；SetWindowRgn 失败时释放创建的区域对象。
     unsafe {
         // 只是挪位置（她在走路）时不重建圆角区域、不重画，免得闪
         let mut old = RECT::default();
         let _ = GetWindowRect(host, &mut old);
         let resized = old.right - old.left != w || old.bottom - old.top != h;
-        let _ = SetWindowPos(host, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        super::win::set_window_pos(host, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         if !resized && !force {
             return;
         }
-        let _ = SetWindowPos(edit, None, pad_x, (h - line * n) / 2, w - 2 * pad_x - close_w, line * n, SWP_NOZORDER | SWP_NOACTIVATE);
+        super::win::set_window_pos(edit, None, pad_x, (h - line * n) / 2, w - 2 * pad_x - close_w, line * n, SWP_NOZORDER | SWP_NOACTIVATE);
         let r = (28.0 * s).round() as i32;
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
         if SetWindowRgn(host, Some(rgn), true) == 0 {
             let _ = DeleteObject(HGDIOBJ(rgn.0));
         }
-        let _ = InvalidateRect(Some(host), None, true);
+        super::win::invalidate(host, true);
     }
 }
 
 /// 字变了：行数变了就把框往上长/缩
 fn fit_lines(host: HWND, edit: HWND) {
-    let n = unsafe { SendMessageW(edit, EM_GETLINECOUNT, None, None).0 as i32 }.clamp(1, MAX_LINES);
+    // SAFETY: edit 为有效多行 Edit 控件句柄，EM_GETLINECOUNT 无指针参数。
+    let raw_n = unsafe { SendMessageW(edit, EM_GETLINECOUNT, None, None).0 as i32 };
+    let n = raw_n.clamp(1, MAX_LINES);
     if LINES.swap(n, Ordering::Relaxed) == n {
         return;
     }
     let mut r = RECT::default();
+    // SAFETY: host 为有效宿主窗口句柄，r 为栈上可写 RECT。
     unsafe {
         let _ = GetWindowRect(host, &mut r);
     }
@@ -359,10 +362,12 @@ fn with_hist<R>(f: impl FnOnce(&mut InputHistory) -> R) -> R {
     let mut g = HIST.lock().unwrap_or_else(|e| e.into_inner());
     let active = crate::core::skin::active_id();
     let need_reload = g.as_ref().is_none_or(|h| h.skin_id != active);
-    if need_reload {
-        *g = Some(InputHistory::load_for_skin(active));
-    }
-    f(g.as_mut().unwrap())
+    let hist = if need_reload {
+        g.insert(InputHistory::load_for_skin(active))
+    } else {
+        g.get_or_insert_with(|| InputHistory::load_for_skin(active))
+    };
+    f(hist)
 }
 
 /// 清空输入框的 ↑/↓ 历史缓存（「忘掉聊天记录」时同步调用）
@@ -379,14 +384,13 @@ fn sync_edit(host: HWND, edit: HWND) {
     let has = !edit_text(edit).trim().is_empty();
     HAS_TEXT.store(has, Ordering::Relaxed);
     fit_lines(host, edit);
-    unsafe {
-        let _ = InvalidateRect(Some(edit), None, true);
-    }
+    super::win::invalidate(edit, true);
 }
 
 fn set_edit(edit: HWND, text: &str) {
     let w = wide(&text.replace('\n', "\r\n"));
     let end = w.len().saturating_sub(1);
+    // SAFETY: edit 为有效 Edit 控件句柄，w 为以 NUL 结尾的 UTF-16 缓冲区，在同步调用期间有效。
     unsafe {
         // WM_SETTEXT 在 edit_proc 里会同步触发 sync_edit
         let _ = SetWindowTextW(edit, PCWSTR(w.as_ptr()));
@@ -397,6 +401,7 @@ fn set_edit(edit: HWND, text: &str) {
 
 /// 光标在第几行 / 一共几行（包括自动折行）
 fn caret_line(edit: HWND) -> (i32, i32) {
+    // SAFETY: edit 为有效 Edit 控件句柄，EM_LINEFROMCHAR/EM_GETLINECOUNT 仅按值传递参数。
     unsafe {
         let cur = SendMessageW(edit, EM_LINEFROMCHAR, Some(WPARAM(usize::MAX)), None).0 as i32;
         let n = SendMessageW(edit, EM_GETLINECOUNT, None, None).0 as i32;
@@ -404,7 +409,10 @@ fn caret_line(edit: HWND) -> (i32, i32) {
     }
 }
 
-fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool { unsafe { GetKeyState(vk.0 as i32) < 0 } }
+fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: GetKeyState 为只读按键状态查询，无前置条件。
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
 
 /// 输入框里有没有打了字（不算空白）。行为层判断「别的动作要不要顺手关掉空输入框」用
 pub fn has_text() -> bool { HAS_TEXT.load(Ordering::Relaxed) }
@@ -415,13 +423,18 @@ pub fn is_busy() -> bool { BUSY.load(Ordering::Relaxed) }
 /// 聊天输入框是否正拥有键盘焦点
 pub fn is_focused() -> bool {
     let e = EDIT_HWND.load(Ordering::Relaxed);
-    e != 0 && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus().0 as isize == e }
+    if e == 0 {
+        return false;
+    }
+    // SAFETY: GetFocus 为只读查询，返回当前线程焦点窗口句柄。
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus().0 as isize == e }
 }
 
 unsafe fn delete_prev_word(hwnd: HWND) {
     if BUSY.load(Ordering::Relaxed) {
         return;
     }
+    // SAFETY: hwnd 为有效 Edit 控件句柄；s/e 为栈上 u32 变量，empty 为以 NUL 结尾的 UTF-16 缓冲区，在 SendMessageW 同步返回前均有效。
     unsafe {
         let (mut s, mut e) = (0u32, 0u32);
         SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut s as *mut u32 as usize)), Some(LPARAM(&mut e as *mut u32 as isize)));
@@ -486,10 +499,7 @@ pub(crate) fn prev_word_utf16(text: &str, caret_utf16: usize) -> usize {
 /// 「×」按钮在 host 客户区里的矩形
 fn close_rect(host: HWND) -> RECT {
     let s = super::current_scale();
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(host, &mut rc);
-    }
+    let rc = super::win::client_rect(host);
     let pad = (6.0 * s).round() as i32;
     let w = (CLOSE_W * s).round() as i32;
     RECT { left: rc.right - pad - w, top: rc.top, right: rc.right - pad / 2, bottom: rc.bottom }
@@ -504,6 +514,7 @@ fn in_close(host: HWND, lp: LPARAM) -> bool {
 
 /// 画「×」：两条斜线，悬停时变红
 unsafe fn paint_close(hdc: windows::Win32::Graphics::Gdi::HDC, host: HWND) {
+    // SAFETY: hdc 为 BeginPaint 提供的有效绘图 DC；临时画笔在恢复原选定对象后立即释放。
     unsafe {
         let s = super::current_scale();
         let r = close_rect(host);
@@ -524,6 +535,7 @@ unsafe fn paint_close(hdc: windows::Win32::Graphics::Gdi::HDC, host: HWND) {
 
 /// 空输入框上画灰色提示字（在 Edit 自己画完之后叠上去）
 unsafe fn paint_cue(edit: HWND) {
+    // SAFETY: edit 为有效 Edit 控件句柄；GetDC 返回的有效 DC 在恢复原字体后通过 ReleaseDC 归还。
     unsafe {
         if GetWindowTextLengthW(edit) > 0 || COMPOSING.load(Ordering::Relaxed) {
             return;
@@ -536,8 +548,7 @@ unsafe fn paint_cue(edit: HWND) {
         let of = SelectObject(hdc, HGDIOBJ(font.0 as *mut _));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, CUE_COLOR);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(edit, &mut rc);
+        let mut rc = super::win::client_rect(edit);
         rc.left += 2; // 和 Edit 默认左边距对齐，光标落在提示字开头
         let mut text = wide(if BUSY.load(Ordering::Relaxed) { CUE_BUSY } else { CUE });
         text.pop(); // 去掉结尾的 0
@@ -548,6 +559,7 @@ unsafe fn paint_cue(edit: HWND) {
 }
 
 fn edit_text(edit: HWND) -> String {
+    // SAFETY: edit 为有效窗口句柄，buf 长度为 n + 1，足以容纳文本及结尾 NUL。
     unsafe {
         let n = GetWindowTextLengthW(edit).max(0);
         let mut buf = vec![0u16; n as usize + 1];
@@ -557,6 +569,8 @@ fn edit_text(edit: HWND) -> String {
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // SAFETY: 由 Win32 子类分发机制在 UI 线程调用，hwnd 为已子类化的有效 Edit 控件；
+    // 所有临时 UTF-16 缓冲区在 SendMessageW 同步返回前有效，未处理消息透传 DefSubclassProc。
     unsafe {
         match msg {
             WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => {
@@ -629,7 +643,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
                 COMPOSING.store(msg == WM_IME_STARTCOMPOSITION, Ordering::Relaxed);
-                let _ = InvalidateRect(Some(hwnd), None, true);
+                super::win::invalidate(hwnd, true);
             }
             WM_SETTEXT => {
                 let r = DefSubclassProc(hwnd, msg, wp, lp);
@@ -641,7 +655,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // 失焦/禁用/启用时 Edit 只重画一部分，整个重画一次免得提示字残影
             WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE => {
                 let r = DefSubclassProc(hwnd, msg, wp, lp);
-                let _ = InvalidateRect(Some(hwnd), None, true);
+                super::win::invalidate(hwnd, true);
                 return r;
             }
             _ => {}
@@ -652,13 +666,14 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     static TRACKING: AtomicBool = AtomicBool::new(false);
+    // SAFETY: 由 Win32 消息循环在 UI 线程调用，hwnd 为本模块创建的有效宿主窗口；
+    // WM_PAINT 成对调用 BeginPaint/EndPaint 并释放临时 GDI 对象，未处理消息透传 DefWindowProcW。
     unsafe {
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
+                let rc = super::win::client_rect(hwnd);
                 let s = super::current_scale();
                 let pen = CreatePen(PS_SOLID, (2.0 * s).round().max(1.0) as i32, BORDER);
                 let cached_bg = BG_BRUSH.load(Ordering::Relaxed);
@@ -688,8 +703,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let mut pt = windows::Win32::Foundation::POINT::default();
-                let _ = GetCursorPos(&mut pt);
+                let mut pt = super::win::cursor_pos().unwrap_or_default();
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                 let lpp = LPARAM(((pt.y as i16 as u16 as isize) << 16) | (pt.x as i16 as u16 as isize));
                 if (wp.0 as *mut core::ffi::c_void) == hwnd.0 && in_close(hwnd, lpp) {
@@ -705,13 +719,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = InvalidateRect(Some(hwnd), Some(&r), false);
                 }
                 if !TRACKING.swap(true, Ordering::Relaxed) {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
+                    super::win::track_mouse_leave(hwnd);
                 }
                 LRESULT(0)
             }
@@ -737,7 +745,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 } else if let Ok(edit) = GetWindow(hwnd, GW_CHILD) {
                     // 点到内边距：把焦点交给输入框
-                    let _ = SetFocus(Some(edit));
+                    super::win::set_focus(edit);
                 }
                 LRESULT(0)
             }
@@ -780,6 +788,7 @@ mod tests {
 
     fn pump(ms: u64) {
         let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        // SAFETY: msg 为栈上可写 MSG，测试线程中泵送当前线程 Win32 消息队列。
         unsafe {
             let mut msg = MSG::default();
             while std::time::Instant::now() < end {
@@ -807,6 +816,7 @@ mod tests {
                 Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
             })
             .unwrap_or((800, 300));
+        // SAFETY: 手动桌面视觉测试，在当前线程创建临时宿主与聊天框，结束前销毁全部窗口。
         unsafe {
             let hinst: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(None).unwrap().into();
             let owner = CreateWindowExW(

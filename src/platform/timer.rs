@@ -91,15 +91,11 @@ pub(super) fn rearm_with(visible_override: Option<bool>) {
         match due {
             Some(target) => {
                 let ms = target.saturating_sub(now).clamp(1, 0x7fff_ffff) as u32;
-                unsafe {
-                    SetTimer(Some(s.hwnd), TIMER_ID, ms, None);
-                }
+                win::set_timer(s.hwnd, TIMER_ID, ms);
                 hrtimer::arm(ms);
             }
             None => {
-                unsafe {
-                    let _ = KillTimer(Some(s.hwnd), TIMER_ID);
-                }
+                win::kill_timer(s.hwnd, TIMER_ID);
                 hrtimer::cancel();
             }
         }
@@ -342,10 +338,9 @@ impl Plat {
         if !self.is_visible() {
             return;
         }
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
+        let Some(p) = win::cursor_pos() else {
             return;
-        }
+        };
         let rel = (p.x - self.x, p.y - self.y);
         if rel == self.last_cursor {
             return;
@@ -441,10 +436,7 @@ impl Plat {
                 self.toy = None;
                 let size = (crate::render::toy::TOY * self.scale).round() as i32;
                 let (x, y) = if kind == ToyKind::Teaser {
-                    let mut p = POINT::default();
-                    unsafe {
-                        let _ = GetCursorPos(&mut p);
-                    }
+                    let p = win::cursor_pos().unwrap_or_default();
                     self.teaser_pos(p.x, p.y)
                 } else {
                     let wa = self.work_area();
@@ -499,8 +491,7 @@ impl Plat {
     fn toy_step(&mut self, evs: &mut Vec<AppEvent>) {
         let Some(kind) = self.toy.as_ref().map(|t| t.kind) else { return };
         if kind == ToyKind::Teaser {
-            let mut p = POINT::default();
-            if unsafe { GetCursorPos(&mut p) }.is_ok() {
+            if let Some(p) = win::cursor_pos() {
                 let (x, y) = self.teaser_pos(p.x, p.y);
                 if let Some(t) = &mut self.toy {
                     t.move_to(x, y);

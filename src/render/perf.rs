@@ -98,7 +98,9 @@ fn process_cpu_100ns() -> u64 {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
     let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
-    match unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } {
+    // SAFETY: GetCurrentProcess 返回当前进程伪句柄，c/e/k/u 均为当前栈帧内可写 FILETIME。
+    let res = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    match res {
         Ok(()) => ft(k) + ft(u),
         Err(_) => 0,
     }

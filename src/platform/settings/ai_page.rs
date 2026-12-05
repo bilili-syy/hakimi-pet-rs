@@ -80,9 +80,7 @@ impl Dlg {
     pub(super) fn update_ai_hints(&self) {
         let p = &PRESETS[self.preset];
         let link = self.c(ID_KEY_LINK);
-        unsafe {
-            let _ = ShowWindow(link, if !p.key_url.is_empty() && self.page == 1 { SW_SHOW } else { SW_HIDE });
-        }
+        win::show_window(link, if !p.key_url.is_empty() && self.page == 1 { SW_SHOW } else { SW_HIDE });
         set_text(self.c(ID_NOTE), p.note);
         let local = preset_is_local(self.preset);
         set_text(link, if local { "还没装 Ollama？（点这里打开下载页）" } else { "如何获取 API Key？（点这里打开官网）" });

@@ -15,9 +15,7 @@ pub(super) fn on_command(hwnd: HWND, id: i32, code: u32) {
                 let (edit, chk) = if id == ID_KEY_SHOW { (ID_KEY, ID_KEY_SHOW) } else { (ID_TTS_KEY, ID_TTS_KEY_SHOW) };
                 let e = d.c(edit);
                 send(e, EM_SETPASSWORDCHAR, if checked(d.c(chk)) { 0 } else { PASSWORD_DOT }, 0);
-                unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(e), None, true);
-                }
+                win::invalidate(e, true);
             });
         }
         (ID_KEY_LINK, 0) => {
@@ -98,11 +96,13 @@ pub(super) fn on_command(hwnd: HWND, id: i32, code: u32) {
                     return false;
                 }
                 let list = d.c(ID_MEMO_LIST);
+                // SAFETY: `GetMessagePos` 无参数，返回最近一次派发消息时的屏幕光标位置。
                 let pos = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessagePos() };
                 let mut pt = windows::Win32::Foundation::POINT {
                     x: (pos & 0xffff) as i16 as i32,
                     y: ((pos >> 16) & 0xffff) as i16 as i32,
                 };
+                // SAFETY: `list` 为当前备忘列表控件句柄，`pt` 为栈上可写 `POINT`。
                 let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(list, &mut pt) };
                 let lp = ((pt.y as u16 as usize) << 16) | (pt.x as u16 as usize);
                 let res = send(list, 0x01A9 /* LB_ITEMFROMPOINT */, 0, lp as isize) as usize;
@@ -123,9 +123,7 @@ pub(super) fn on_command(hwnd: HWND, id: i32, code: u32) {
             with(|d| {
                 d.memo_clear_form();
                 d.memo_msg("");
-                unsafe {
-                    let _ = SetFocus(Some(d.c(ID_MEMO_TEXT)));
-                }
+                win::set_focus(d.c(ID_MEMO_TEXT));
             });
         }
         (ID_MEMO_SAVE, 0) => memo_save_ui(hwnd),
@@ -143,11 +141,12 @@ pub(super) fn on_command(hwnd: HWND, id: i32, code: u32) {
         (ID_MEMO_CLEAR, 0) => {
             menu("memo:clear");
             with(|d| d.memo_msg("已清掉做完的"));
-            unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 2, 50, None); }
+            win::set_timer(hwnd, 2, 50);
         }
         (IDOK, 0) => {
             // 备忘录页在输入框里按回车 = 添加/保存这条，不是保存设置并关窗
             let in_memo = with(|d| {
+                // SAFETY: `GetFocus` 无参数，返回当前线程拥有键盘焦点的窗口句柄。
                 let f = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
                 d.page == 4 && [ID_MEMO_TEXT, ID_MEMO_DATE, ID_MEMO_TIME].iter().any(|i| d.c(*i) == f)
             })
@@ -160,6 +159,7 @@ pub(super) fn on_command(hwnd: HWND, id: i32, code: u32) {
 }
 
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: 由 Win32 在 UI 线程派发窗口过程；`WM_DRAWITEM`/`WM_DPICHANGED` 的 `lp` 指针在回调期间由系统保证指向有效结构体，GDI 画刷/字体/图标在 `WM_NCDESTROY` 释放。
     unsafe {
         match msg {
             WM_COMMAND => {
@@ -235,30 +235,28 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                         return LRESULT(1);
                     }
                 }
-                if over == hwnd {
-                    let mut pt = windows::Win32::Foundation::POINT::default();
-                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
-                        && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool()
-                    {
-                        let in_edit_frame = with(|d| {
-                            d.frames.iter().any(|(r, h, p)| {
-                                (*p == 0 || *p == d.page)
-                                    && is_edit(*h)
-                                    && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(*h).as_bool()
-                                    && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(*h).as_bool()
-                                    && pt.x >= d.px(r[0])
-                                    && pt.x < d.px(r[0] + r[2])
-                                    && pt.y >= d.px(r[1])
-                                    && pt.y < d.px(r[1] + r[3])
-                            })
+                if over == hwnd
+                    && let Some(mut pt) = win::cursor_pos()
+                    && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool()
+                {
+                    let in_edit_frame = with(|d| {
+                        d.frames.iter().any(|(r, h, p)| {
+                            (*p == 0 || *p == d.page)
+                                && is_edit(*h)
+                                && win::is_window_visible(*h)
+                                && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(*h).as_bool()
+                                && pt.x >= d.px(r[0])
+                                && pt.x < d.px(r[0] + r[2])
+                                && pt.y >= d.px(r[1])
+                                && pt.y < d.px(r[1] + r[3])
                         })
-                        .unwrap_or(false);
-                        if in_edit_frame {
-                            if let Ok(c) = LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM) {
-                                SetCursor(Some(c));
-                            }
-                            return LRESULT(1);
+                    })
+                    .unwrap_or(false);
+                    if in_edit_frame {
+                        if let Ok(c) = LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM) {
+                            SetCursor(Some(c));
                         }
+                        return LRESULT(1);
                     }
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -272,7 +270,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                         .find(|(r, h, p)| {
                             (*p == 0 || *p == d.page)
                                 && is_edit(*h)
-                                && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(*h).as_bool()
+                                && win::is_window_visible(*h)
                                 && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(*h).as_bool()
                                 && x >= d.px(r[0])
                                 && x < d.px(r[0] + r[2])
@@ -283,7 +281,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 })
                 .flatten();
                 if let Some(e) = hit_edit {
-                    let _ = SetFocus(Some(e));
+                    win::set_focus(e);
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
@@ -294,7 +292,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             WM_TIMER => {
                 if wp.0 == 2 {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2);
+                    win::kill_timer(hwnd, 2);
                 }
                 with(|d| {
                     if d.page == 4 && (wp.0 == 2 || crate::core::memo::version() != d.memo_ver) {
@@ -306,7 +304,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as f32;
                 if let Some(r) = (lp.0 as *const RECT).as_ref() {
-                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    win::set_window_pos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 if dpi > 0.0 {
                     with(|d| d.relayout(dpi / 96.0));
@@ -319,14 +317,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             WM_DESTROY => {
                 HWND_ATOMIC.store(0, Ordering::Release);
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 1);
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2);
+                win::kill_timer(hwnd, 1);
+                win::kill_timer(hwnd, 2);
                 RESULTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 if let Some(h) = super::super::main_hwnd()
-                    && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool()
+                    && win::is_window_visible(h)
                     && !super::super::is_chat_open()
                 {
-                    let _ = SetFocus(Some(h));
+                    win::set_focus(h);
                 }
                 LRESULT(0)
             }

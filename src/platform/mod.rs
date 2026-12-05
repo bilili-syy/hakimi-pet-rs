@@ -33,6 +33,7 @@ mod tool_confirm;
 mod toy;
 mod volume;
 mod watch;
+pub(crate) mod win;
 mod window;
 #[cfg(test)]
 mod selftest;
@@ -60,8 +61,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -159,7 +159,7 @@ pub(crate) fn own_visible_windows() -> Vec<HWND> {
         .into_iter()
         .flatten()
         {
-            if !h.is_invalid() && unsafe { IsWindowVisible(h).as_bool() } {
+            if !h.is_invalid() && win::is_window_visible(h) {
                 out.push(h);
             }
         }
@@ -275,6 +275,7 @@ pub(crate) fn now_ms() -> u64 {
 
 /// 番茄钟专用单调毫秒时钟：Windows GetTickCount64 明确计入 S3 睡眠和 S4 休眠时间，且不受手动改系统时间影响
 pub(crate) fn pomo_now_ms() -> u64 {
+    // SAFETY: GetTickCount64 无前置条件，返回系统启动以来的单调毫秒计数。
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }.max(1)
 }
 
@@ -282,9 +283,7 @@ pub(crate) fn pomo_now_ms() -> u64 {
 pub(crate) fn post_event(ev: AppEvent) {
     EVENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(ev);
     if let Some(h) = main_hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_EVENT, WPARAM(0), LPARAM(0));
-        }
+        win::post_message(h, WM_APP_EVENT, 0, 0);
     }
 }
 
@@ -293,6 +292,7 @@ pub(crate) fn post_event(ev: AppEvent) {
 /// 创建窗口、托盘，跑消息循环直到退出。
 /// make 拿到 EventSender（内部 PostMessage 到 UI 线程）后构造 Handler。
 pub fn run(make: impl FnOnce(EventSender) -> Box<dyn Handler>) {
+    // SAFETY: 进程启动初期在主 UI 线程设置 Per-Monitor V2 DPI 感知并初始化 STA COM。
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // ShellExecuteW / SHGetKnownFolderPath 推荐 UI 线程开启 STA COM
@@ -315,8 +315,7 @@ pub fn run(make: impl FnOnce(EventSender) -> Box<dyn Handler>) {
     };
     MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-    let dpi = if dpi > 0.0 { dpi } else { 1.0 };
+    let dpi = win::dpi_scale(hwnd);
     DPI_BITS.store(dpi.to_bits(), Ordering::Relaxed);
     // 实际缩放 = 系统 DPI × 设置里的「哈基米大小」
     let scale = dpi * crate::core::config::get().scale;
@@ -327,15 +326,13 @@ pub fn run(make: impl FnOnce(EventSender) -> Box<dyn Handler>) {
     let wa = work_area_at(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
     let x = (wa.left as f32 + (wa.right - wa.left) as f32 * 0.62 - w as f32 / 2.0).round() as i32;
     let y = wa.bottom - h;
-    unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-    }
+    win::set_window_pos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
 
     let tx = EventSender::new(post_event);
     let handler = make(tx);
     HANDLER.with(|c| *c.borrow_mut() = Some(handler));
 
-    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default() };
+    let hinst: HINSTANCE = win::module_handle();
     let chat = Chat::new(hwnd, hinst, scale);
     let now = now_ms();
     let cfg = crate::core::config::get();
@@ -379,6 +376,7 @@ pub fn run(make: impl FnOnce(EventSender) -> Box<dyn Handler>) {
     rearm();
     spawn_startup_update_check();
 
+    // SAFETY: 在主 UI 线程运行 Win32 消息循环；hrtimer 句柄在退出前有效，msg 为栈上可写结构体。
     unsafe {
         let mut msg = MSG::default();
         if let Some(t) = hrtimer::handle() {
@@ -624,10 +622,8 @@ fn do_quit() {
         s.hwnd
     });
     if let Some(h) = hwnd {
-        unsafe {
-            let _ = KillTimer(Some(h), TIMER_ID);
-            let _ = DestroyWindow(h);
-        }
+        win::kill_timer(h, TIMER_ID);
+        win::destroy_window(h);
     }
 }
 

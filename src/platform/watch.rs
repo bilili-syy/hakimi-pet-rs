@@ -113,6 +113,7 @@ pub fn sample() -> Sample {
     use windows::core::PWSTR;
 
     let mut out = Sample::default();
+    // SAFETY: 所有缓冲区与输出变量（lii/pid/buf/path/len）均位于当前栈帧内，OpenProcess 成功后在同作用域立即 CloseHandle。
     unsafe {
         let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         if GetLastInputInfo(&mut lii).as_bool() {

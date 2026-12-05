@@ -43,11 +43,11 @@ impl Dlg {
                     let short: String = if t.chars().count() > 16 { t.chars().take(15).collect::<String>() + "…" } else { t.clone() };
                     set_text(h, &short);
                     set_checked(h, false);
-                    unsafe { let _ = ShowWindow(h, SW_SHOW); }
+                    win::show_window(h, SW_SHOW);
                 }
-                None => unsafe {
-                    let _ = ShowWindow(h, SW_HIDE);
-                },
+                None => {
+                    win::show_window(h, SW_HIDE);
+                }
             }
         }
         if self.report_mems.is_empty() {

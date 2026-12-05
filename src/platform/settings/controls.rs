@@ -229,10 +229,12 @@ pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 // ---------------------------------------------------------------- 控件小工具
 
 pub(super) fn ctl(hwnd: HWND, id: i32) -> HWND {
+    // SAFETY: `hwnd` 为当前设置父窗口句柄，`GetDlgItem` 仅按控件 ID 查询子控件句柄。
     unsafe { GetDlgItem(Some(hwnd), id).unwrap_or_default() }
 }
 
 pub(super) fn get_text(h: HWND) -> String {
+    // SAFETY: `buf` 分配 `n + 1` 个 UTF-16 单元以容纳完整文本与 NUL 终止符，`GetWindowTextW` 写入不越界。
     unsafe {
         let n = GetWindowTextLengthW(h).max(0) as usize;
         let mut buf = vec![0u16; n + 1];
@@ -243,12 +245,14 @@ pub(super) fn get_text(h: HWND) -> String {
 
 pub(super) fn set_text(h: HWND, s: &str) {
     let w = wide(s);
+    // SAFETY: `w` 为有效 NUL 结尾 UTF-16 缓冲区，在 `SetWindowTextW` 同步调用期间保持有效。
     unsafe {
         let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
     }
 }
 
 pub(super) fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    // SAFETY: 调用方确保消息参数与任何指向栈上缓冲区的 `lp` 在同步 `SendMessageW` 调用期间有效。
     unsafe { SendMessageW(h, msg, Some(WPARAM(wp)), Some(LPARAM(lp))).0 }
 }
 
@@ -282,18 +286,18 @@ pub(super) fn cue(h: HWND, s: &str) {
 }
 
 pub(super) fn enable(h: HWND, on: bool) {
+    // SAFETY: `EnableWindow` 仅切换控件启用状态，无效句柄由 Win32 安全忽略。
     unsafe {
         let _ = EnableWindow(h, on);
     }
 }
 
 pub(super) fn repaint(h: HWND) {
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(h), None, true);
-    }
+    crate::platform::win::invalidate(h, true);
 }
 
 pub(super) fn msgbox(owner: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> i32 {
     let t = wide(text);
+    // SAFETY: `t` 与静态标题字面量均为 NUL 结尾 UTF-16 字符串，`owner` 为当前设置窗口句柄。
     unsafe { MessageBoxW(Some(owner), PCWSTR(t.as_ptr()), w!("哈基米设置"), flags).0 }
 }

@@ -10,6 +10,7 @@
 use super::sys::wide;
 use crate::core::config::{self, Config};
 use crate::core::memo::{Dt, Repeat};
+use crate::platform::win;
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
@@ -20,17 +21,14 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, OUT_DEFAULT_PRECIS, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::ApplicationInstallationAndServicing::{ACTCTXW, ActivateActCtx, CreateActCtxW, DeactivateActCtx};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, HICON, HMENU, IDC_ARROW, IDC_HAND, IDNO,
-    IDYES, IsDialogMessageW, IsWindow, LoadCursorW, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL,
-    MSG, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY,
-    WM_NCDESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WM_CLOSE,
+    CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, HICON, HMENU, IDC_ARROW, IDC_HAND, IDNO, IDYES,
+    IsDialogMessageW, LoadCursorW, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NCDESTROY, WM_SETFONT,
+    WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, w};
 
@@ -117,7 +115,7 @@ static FOUND_MODELS: Mutex<Option<(u64, Vec<String>, String)>> = Mutex::new(None
 static ACTCTX: AtomicIsize = AtomicIsize::new(0);
 
 fn hinst() -> HINSTANCE {
-    unsafe { GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default() }
+    win::module_handle()
 }
 
 /// 设置窗口开着吗
@@ -137,10 +135,13 @@ pub fn dialog_message(msg: &MSG) -> bool {
         return false;
     }
     let hwnd = HWND(h as *mut _);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool()
-            || (msg.hwnd != hwnd && !windows::Win32::UI::WindowsAndMessaging::IsChild(hwnd, msg.hwnd).as_bool())
-        {
+    if !win::is_window(hwnd) {
+        return false;
+    }
+    if msg.hwnd != hwnd {
+        // SAFETY: `hwnd` 已通过 `is_window` 校验，`IsChild` 仅查询窗口父子关系。
+        let is_child = unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(hwnd, msg.hwnd).as_bool() };
+        if !is_child {
             return false;
         }
     }
@@ -148,6 +149,7 @@ pub fn dialog_message(msg: &MSG) -> bool {
         // 备忘录列表聚焦时按 Delete 键直接触发删除
         if msg.wParam.0 == 0x2E /* VK_DELETE */ {
             let on_memo_list = with(|d| {
+                // SAFETY: `GetFocus` 无参数，返回当前线程拥有键盘焦点的窗口句柄。
                 let f = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
                 d.page == 4 && d.c(ID_MEMO_LIST) == f && d.memo_sel.is_some()
             })
@@ -159,6 +161,7 @@ pub fn dialog_message(msg: &MSG) -> bool {
         }
         // 回车键：备忘录输入框里直接添加/保存；聚焦在自绘按钮（BS_OWNERDRAW）上时激活该按钮
         if msg.wParam.0 == 0x0D /* VK_RETURN */ {
+            // SAFETY: `GetFocus` 无参数，返回当前线程拥有键盘焦点的窗口句柄。
             let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
             let in_memo_edit = with(|d| {
                 d.page == 4 && [ID_MEMO_TEXT, ID_MEMO_DATE, ID_MEMO_TIME].iter().any(|i| d.c(*i) == focus)
@@ -168,6 +171,7 @@ pub fn dialog_message(msg: &MSG) -> bool {
                 memo_save_ui(hwnd);
                 return true;
             }
+            // SAFETY: 仅在 `focus` 非无效句柄时查询其启用状态、类名、样式与控件 ID，并在 UI 线程向有效 `hwnd` 发送 `WM_COMMAND`。
             unsafe {
                 if !focus.is_invalid() && windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(focus).as_bool() {
                     let mut cls = [0u16; 16];
@@ -187,6 +191,7 @@ pub fn dialog_message(msg: &MSG) -> bool {
             }
         }
     }
+    // SAFETY: `hwnd` 已通过 `is_window` 校验，`msg` 为当前消息循环的有效只读引用。
     unsafe { IsDialogMessageW(hwnd, msg).as_bool() }
 }
 
@@ -196,9 +201,7 @@ pub fn open_focus_key(page: u8) {
     if page == 0 {
         with(|d| {
             if !preset_is_local(d.preset) && get_text(d.c(ID_KEY)).trim().is_empty() {
-                unsafe {
-                    let _ = SetFocus(Some(d.c(ID_KEY)));
-                }
+                win::set_focus(d.c(ID_KEY));
             }
         });
     }
@@ -210,13 +213,14 @@ pub fn open(page: u8) {
     let h = HWND_ATOMIC.load(Ordering::Relaxed);
     if h != 0 {
         let hwnd = HWND(h as *mut _);
-        unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        if win::is_window(hwnd) {
+            win::show_window(hwnd, SW_RESTORE);
+            // SAFETY: `hwnd` 已通过 `is_window` 校验，`SetForegroundWindow` 仅切换前台激活状态。
+            unsafe {
                 let _ = SetForegroundWindow(hwnd);
-                with(|d| d.show_page(page.min(max_page)));
-                return;
             }
+            with(|d| d.show_page(page.min(max_page)));
+            return;
         }
         HWND_ATOMIC.store(0, Ordering::Relaxed);
     }
@@ -230,10 +234,8 @@ pub fn close_now() {
     let h = HWND_ATOMIC.load(Ordering::Acquire);
     if h != 0 {
         let hwnd = HWND(h as *mut _);
-        unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
-                let _ = DestroyWindow(hwnd);
-            }
+        if win::is_window(hwnd) {
+            win::destroy_window(hwnd);
         }
     }
 }
@@ -254,6 +256,7 @@ fn actctx() -> Option<HANDLE> {
     }
     let p = wide(&path.to_string_lossy());
     let ctx = ACTCTXW { cbSize: std::mem::size_of::<ACTCTXW>() as u32, lpSource: PCWSTR(p.as_ptr()), ..Default::default() };
+    // SAFETY: `ctx.cbSize` 与 `ACTCTXW` 字节大小一致，`p` 为有效 NUL 结尾 UTF-16 路径并在调用期间存活。
     let h = unsafe { CreateActCtxW(&ctx) }.ok()?;
     ACTCTX.store(h.0 as isize, Ordering::Relaxed);
     Some(h)
@@ -262,9 +265,13 @@ fn actctx() -> Option<HANDLE> {
 fn create(page: u8) -> windows::core::Result<()> {
     let ctx = actctx();
     let mut cookie = 0usize;
-    let activated = ctx.is_some_and(|c| unsafe { ActivateActCtx(Some(c), &mut cookie).is_ok() });
+    let activated = ctx.is_some_and(|c| {
+        // SAFETY: `c` 为 `CreateActCtxW` 返回的有效激活上下文句柄，`cookie` 为栈上可写变量。
+        unsafe { ActivateActCtx(Some(c), &mut cookie).is_ok() }
+    });
     let r = create_inner(page);
     if activated {
+        // SAFETY: `activated` 为 true，确保 `cookie` 来自上方配对成功的 `ActivateActCtx` 调用。
         unsafe {
             let _ = DeactivateActCtx(0, cookie);
         }
@@ -273,6 +280,7 @@ fn create(page: u8) -> windows::core::Result<()> {
 }
 
 fn create_inner(page: u8) -> windows::core::Result<()> {
+    // SAFETY: 仅在 UI 线程创建设置窗口；所有 Win32 结构体均设置正确的尺寸字段，画刷/字体/图标句柄在 `WM_NCDESTROY` 中统一释放。
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -364,7 +372,7 @@ fn create_inner(page: u8) -> windows::core::Result<()> {
         d.fill(&cfg, d.orig_autostart);
         d.show_page(page.min((PAGES.len() - 1) as u8));
         DLG.with(|c| *c.borrow_mut() = Some(d));
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        win::show_window(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Ok(())
     }
@@ -382,6 +390,7 @@ pub(crate) fn make_icon() -> Option<HICON> {
     }
     // AND 掩码全 0（透明度由 alpha 决定），每行按 16 位对齐
     let mask = vec![0u8; (((w + 15) / 16 * 2) * h) as usize];
+    // SAFETY: `mask` 按 16 位步长分配覆盖 `w * h`，`bgra` 长度为 `w * h * 4`，两者在 `CreateIcon` 返回前均有效。
     unsafe { CreateIcon(Some(hinst()), w, h, 1, 32, mask.as_ptr(), bgra.as_ptr()).ok() }
 }
 
@@ -393,6 +402,7 @@ impl Dlg {
     /// 先创建新字体并替换，返回旧字体列表（由调用方在所有控件 WM_SETFONT 之后再 DeleteObject，避免 UAF）
     fn make_fonts(&mut self) -> [HFONT; 5] {
         let old = [self.font, self.bold, self.link, self.nav, self.nav_bold];
+        // SAFETY: 每次调用 `CreateFontW` 时 `fw` 均为栈上有效 NUL 结尾 UTF-16 切片；旧句柄交由调用方延后释放。
         unsafe {
             let (body, bold) = ui_faces();
             let mk = |size: f32, weight: i32, underline: u32| {
@@ -425,6 +435,7 @@ impl Dlg {
     }
 
     fn delete_fonts(fonts: [HFONT; 5]) {
+        // SAFETY: 调用方保证传入的 `HFONT` 已从所有子控件解绑且仅释放一次。
         unsafe {
             for f in fonts {
                 if !f.is_invalid() {
@@ -448,6 +459,7 @@ impl Dlg {
     #[allow(clippy::too_many_arguments)]
     fn add(&mut self, page: u8, class: PCWSTR, text: &str, style: u32, ex: u32, id: i32, r: [f32; 4]) -> HWND {
         let t = wide(text);
+        // SAFETY: `class` 与 `t` 均为有效 NUL 结尾 UTF-16 字符串，`self.hwnd` 为有效的设置父窗口句柄。
         let h = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(ex),
@@ -557,9 +569,7 @@ impl Dlg {
         send(self.c(ID_LIST), LB_SETCURSEL, idx as usize, 0);
         for c in &self.ctls {
             let show = c.page == 0 || c.page == self.page;
-            unsafe {
-                let _ = ShowWindow(c.h, if show { SW_SHOW } else { SW_HIDE });
-            }
+            win::show_window(c.h, if show { SW_SHOW } else { SW_HIDE });
         }
         // 备忘录与周报页不走「保存」：「恢复默认」藏起来；若前 3 页没有未保存改动，底部只留一个「关闭」按钮免得困惑
         let instant_page = self.page >= 4;
@@ -567,14 +577,12 @@ impl Dlg {
         set_text(self.c(IDCANCEL), if show_save { "取消" } else { "关闭" });
         enable(self.c(ID_DEFAULTS), !instant_page);
         enable(self.c(IDOK), show_save);
-        unsafe {
-            let _ = ShowWindow(self.c(ID_DEFAULTS), if instant_page { SW_HIDE } else { SW_SHOW });
-            let _ = ShowWindow(self.c(IDOK), if show_save { SW_SHOW } else { SW_HIDE });
-            if self.page == 4 {
-                windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(self.hwnd), 1, 1000, None);
-            } else {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.hwnd), 1);
-            }
+        win::show_window(self.c(ID_DEFAULTS), if instant_page { SW_HIDE } else { SW_SHOW });
+        win::show_window(self.c(IDOK), if show_save { SW_SHOW } else { SW_HIDE });
+        if self.page == 4 {
+            win::set_timer(self.hwnd, 1, 1000);
+        } else {
+            win::kill_timer(self.hwnd, 1);
         }
         if self.page == 4 {
             self.memo_refresh();
@@ -610,21 +618,20 @@ impl Dlg {
         self.scale = scale;
         let old_fonts = self.make_fonts();
         for c in &self.ctls {
+            // SAFETY: `c.h` 为当前设置窗口的子控件句柄，`GetDlgCtrlID` 仅读取控件 ID。
             let id = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(c.h) };
             // 先换新字体再挪位置（SetWindowPos 会触发重绘），最后统一销毁旧字体
             send(c.h, WM_SETFONT, self.font_for(id).0 as usize, 0);
             let r = c.r;
-            unsafe {
-                let _ = SetWindowPos(
-                    c.h,
-                    None,
-                    self.px(r[0]),
-                    self.px(r[1]),
-                    self.px(r[2]),
-                    self.px(r[3]),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+            win::set_window_pos(
+                c.h,
+                None,
+                self.px(r[0]),
+                self.px(r[1]),
+                self.px(r[2]),
+                self.px(r[3]),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         send(self.c(ID_LIST), LB_SETITEMHEIGHT, 0, self.px(40.0) as isize);
         Self::delete_fonts(old_fonts);
@@ -687,9 +694,7 @@ fn close(hwnd: HWND, ask: bool) {
 }
 
 fn destroy(hwnd: HWND) {
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    win::destroy_window(hwnd);
 }
 
 fn post_result(hwnd: isize, id: i32, tag: u64, ok: bool, text: String) {
@@ -698,9 +703,7 @@ fn post_result(hwnd: isize, id: i32, tag: u64, ok: bool, text: String) {
         return;
     }
     RESULTS.lock().unwrap_or_else(|e| e.into_inner()).push((id, tag, ok, text));
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_RESULT, WPARAM(0), LPARAM(0));
-    }
+    let _ = win::post_message(HWND(hwnd as *mut _), WM_RESULT, 0, 0);
 }
 
 fn on_results() {

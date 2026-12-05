@@ -51,6 +51,7 @@ fn popup_temp_menu(hwnd: HWND, items: &[(&str, &str)]) {
         }
     }
     SUBMENU_OPEN.with(|s| s.set(true));
+    // SAFETY: `hwnd` 为当前有效的快捷面板窗口句柄，在 UI 线程弹出原生上下文菜单。
     unsafe {
         m.show_context_menu_for_hwnd(hwnd.0 as isize, None);
     }
@@ -236,6 +237,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            // SAFETY: 正在处理发给 `hwnd` 的 `WM_PAINT` 消息，满足 `paint::paint` 的调用前提。
             unsafe { paint::paint(hwnd) };
             LRESULT(0)
         }
@@ -245,6 +247,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     .as_ref()
                     .is_some_and(|p| p.hover != Part::None || p.drag != DragSlider::None)
             });
+            // SAFETY: 仅使用系统预定义光标 ID（`IDC_HAND`/`IDC_ARROW`）加载并设置当前光标。
             unsafe {
                 let cur = LoadCursorW(None, if clickable { IDC_HAND } else { IDC_ARROW }).unwrap_or_default();
                 SetCursor(Some(cur));
@@ -259,22 +262,12 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let Some(p) = g.as_mut() else { return DragSlider::None };
                 if !p.tracking_leave {
                     p.tracking_leave = true;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
+                    win::track_mouse_leave(hwnd);
                 }
                 let next_hover = part_at(lx, ly, has_outfit);
                 if next_hover != p.hover {
                     p.hover = next_hover;
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    win::invalidate(hwnd, false);
                 }
                 p.drag
             });
@@ -289,9 +282,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     p.tracking_leave = false;
                     if p.hover != Part::None {
                         p.hover = Part::None;
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        win::invalidate(hwnd, false);
                     }
                 }
             });
@@ -308,9 +299,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             p.drag = DragSlider::Voice;
                         }
                     });
-                    unsafe {
-                        let _ = SetCapture(hwnd);
-                    }
+                    win::set_capture(hwnd);
                     apply_slider_drag(DragSlider::Voice, lx, false);
                 }
                 Part::MusicSlider => {
@@ -319,9 +308,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             p.drag = DragSlider::Music;
                         }
                     });
-                    unsafe {
-                        let _ = SetCapture(hwnd);
-                    }
+                    win::set_capture(hwnd);
                     apply_slider_drag(DragSlider::Music, lx, false);
                 }
                 other => handle_left_click(hwnd, other),
@@ -337,9 +324,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     .unwrap_or(DragSlider::None)
             });
             if drag != DragSlider::None {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                win::release_capture();
                 apply_slider_drag(drag, lx, true);
             }
             LRESULT(0)
@@ -366,6 +351,7 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 x: (lp.0 & 0xffff) as u16 as i16 as i32,
                 y: ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32,
             };
+            // SAFETY: `hwnd` 为当前快捷面板窗口句柄，`pt` 为栈上可写 `POINT`。
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
@@ -432,6 +418,9 @@ pub(super) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            // SAFETY: 将未处理的消息原样转发给 Win32 默认窗口过程。
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
     }
 }

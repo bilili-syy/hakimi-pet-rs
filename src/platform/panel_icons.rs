@@ -337,6 +337,7 @@ pub unsafe fn blit_pixmap_to_dc(hdc: windows::Win32::Graphics::Gdi::HDC, pm: &Pi
         },
         ..Default::default()
     };
+    // SAFETY: 调用方保证 `hdc` 有效；`bgra` 长度为 `w * h * 4` 字节，与 32 位 `bi` 维度匹配且在 `SetDIBitsToDevice` 期间存活。
     unsafe {
         SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bi, DIB_RGB_COLORS);
     }

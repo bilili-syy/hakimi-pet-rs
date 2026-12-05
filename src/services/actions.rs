@@ -191,9 +191,10 @@ pub fn extract(text: &str) -> (String, Vec<ChatAct>) {
     let mut acts = Vec::new();
     let mut rest = text;
 
-    while let Some((idx, open_ch)) = rest.char_indices().find(|&(_, c)| open_close_pair(c).is_some()) {
+    while let Some((idx, open_ch, close_ch)) =
+        rest.char_indices().find_map(|(i, c)| open_close_pair(c).map(|cl| (i, c, cl)))
+    {
         clean.push_str(&rest[..idx]);
-        let close_ch = open_close_pair(open_ch).unwrap();
         let after_open = &rest[idx + open_ch.len_utf8()..];
         let Some(end_rel) = after_open.find(close_ch) else {
             // 没闭合：原样保留剩余字符

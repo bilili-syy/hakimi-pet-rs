@@ -11,6 +11,7 @@ use super::settings::ui_faces;
 use super::sys::wide;
 use super::volume::{pick_popup_pos, step_pct};
 use crate::core::{config, costume, memo, skin};
+use crate::platform::win;
 use crate::types::{AppEvent, MenuAction};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -18,11 +19,7 @@ use tiny_skia::{Pixmap, Transform};
 use tray_icon::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_SPACE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -233,34 +230,29 @@ pub fn part_at(lx: f32, ly: f32, has_outfit: bool) -> Part {
     Part::None
 }
 
-fn dpi_scale(anchor: HWND) -> f32 {
-    let d = unsafe {
-        let wd = if !anchor.is_invalid() { GetDpiForWindow(anchor) } else { 0 };
-        if wd > 0 { wd } else { GetDpiForSystem() }
-    };
-    (if d == 0 { 96 } else { d }) as f32 / 96.0
-}
-
 unsafe fn create_fonts(s: f32) -> (HFONT, HFONT, HFONT, HFONT, HFONT) {
     let (body_face, bold_face) = ui_faces();
-    let mk = |size: f32, bold: bool| unsafe {
+    let mk = |size: f32, bold: bool| {
         let fw = wide(if bold { bold_face } else { body_face });
-        CreateFontW(
-            -(size * s).round() as i32,
-            0,
-            0,
-            0,
-            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            PCWSTR(fw.as_ptr()),
-        )
+        // SAFETY: `fw` 为有效 NUL 结尾 UTF-16 字体名并在 `CreateFontW` 调用期间存活；返回的 `HFONT` 由 `delete_fonts` 释放。
+        unsafe {
+            CreateFontW(
+                -(size * s).round() as i32,
+                0,
+                0,
+                0,
+                if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FF_DONTCARE.0 as u32,
+                PCWSTR(fw.as_ptr()),
+            )
+        }
     };
     (mk(12.2, false), mk(12.2, true), mk(14.5, true), mk(11.3, false), mk(11.3, true))
 }
@@ -268,6 +260,7 @@ unsafe fn create_fonts(s: f32) -> (HFONT, HFONT, HFONT, HFONT, HFONT) {
 unsafe fn delete_fonts(fs: (HFONT, HFONT, HFONT, HFONT, HFONT)) {
     for f in [fs.0, fs.1, fs.2, fs.3, fs.4] {
         if !f.is_invalid() {
+            // SAFETY: 调用方保证传入字体句柄未再被任何设备上下文选中且仅释放一次。
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(f.0));
             }
@@ -277,6 +270,7 @@ unsafe fn delete_fonts(fs: (HFONT, HFONT, HFONT, HFONT, HFONT)) {
 
 unsafe fn apply_round_rgn(hwnd: HWND, w: i32, h: i32, s: f32) {
     let rad = (16.0 * s).round() as i32;
+    // SAFETY: `hwnd` 为有效面板窗口；成功调用 `SetWindowRgn` 后区域句柄所有权移交给系统。
     unsafe {
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
         if !rgn.is_invalid() {
@@ -287,18 +281,22 @@ unsafe fn apply_round_rgn(hwnd: HWND, w: i32, h: i32, s: f32) {
 
 fn ensure_created() -> Option<HWND> {
     if let Some(h) = PANEL.with(|c| c.borrow().as_ref().map(|p| p.hwnd))
-        && unsafe { IsWindow(Some(h)).as_bool() }
+        && win::is_window(h)
     {
         return Some(h);
     }
     let owner = super::main_hwnd().unwrap_or_default();
-    let s = dpi_scale(owner);
+    let s = win::dpi_scale(owner);
+    let hinst = win::module_handle();
+    if hinst.0.is_null() {
+        return None;
+    }
+    // SAFETY: 仅在 UI 线程注册快捷面板窗口类并创建弹窗；`WNDCLASSEXW.cbSize` 正确，创建的窗口与字体句柄由 `shutdown` 释放。
     unsafe {
-        let hinst = GetModuleHandleW(None).ok()?;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst.into(),
+            hInstance: hinst,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
@@ -317,7 +315,7 @@ fn ensure_created() -> Option<HWND> {
             h,
             if owner.is_invalid() { None } else { Some(owner) },
             None,
-            Some(hinst.into()),
+            Some(hinst),
             None,
         )
         .ok()?;
@@ -346,22 +344,26 @@ fn ensure_created() -> Option<HWND> {
 fn place_near_pet(hwnd: HWND) {
     let Some(pet) = super::main_hwnd() else { return };
     let mut pr = RECT::default();
-    if unsafe { GetWindowRect(pet, &mut pr) }.is_err() {
+    // SAFETY: `pet` 为主窗口句柄，`pr` 为栈上可写 `RECT`。
+    let rect_res = unsafe { GetWindowRect(pet, &mut pr) };
+    if rect_res.is_err() {
         return;
     }
-    let s = dpi_scale(pet);
+    let s = win::dpi_scale(pet);
     PANEL.with(|c| {
         if let Some(p) = c.borrow_mut().as_mut()
             && (p.scale - s).abs() > 0.01
         {
             let old = (p.font, p.bold, p.title_bold, p.small, p.small_bold);
             p.scale = s;
+            // SAFETY: 在 UI 线程按新的 DPI 缩放系数重建面板字体。
             let nf = unsafe { create_fonts(s) };
             p.font = nf.0;
             p.bold = nf.1;
             p.title_bold = nf.2;
             p.small = nf.3;
             p.small_bold = nf.4;
+            // SAFETY: `old` 已被新字体替换且当前不在 `WM_PAINT` 中被任何 DC 选中。
             unsafe { delete_fonts(old) };
         }
     });
@@ -370,10 +372,11 @@ fn place_near_pet(hwnd: HWND) {
     let wa = super::work_area_of(pet);
     let gap = (8.0 * s).round() as i32;
     let (x, y) = pick_popup_pos(pr, (w, h), wa, gap);
+    // SAFETY: `hwnd` 为有效的快捷面板窗口，按新尺寸刷新圆角窗口区域。
     unsafe {
         apply_round_rgn(hwnd, w, h, s);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
+    win::set_window_pos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
 }
 
 /// 右键桌宠：已开则收起，未开则收起迷你音量条并弹出快捷面板
@@ -390,12 +393,13 @@ pub fn open() {
     let Some(hwnd) = ensure_created() else { return };
     place_near_pet(hwnd);
     PANEL_VISIBLE.store(true, Ordering::Relaxed);
+    win::show_window(hwnd, SW_SHOW);
+    // SAFETY: `hwnd` 为已创建的快捷面板窗口，`SetForegroundWindow` 仅切换前台激活状态。
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    win::set_focus(hwnd);
+    win::invalidate(hwnd, false);
 }
 
 pub fn sync_if_open() {
@@ -403,9 +407,7 @@ pub fn sync_if_open() {
         return;
     }
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        win::invalidate(h, false);
     }
 }
 
@@ -432,9 +434,7 @@ pub fn hide() {
         }
     });
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
+        win::show_window(h, SW_HIDE);
     }
 }
 
@@ -444,10 +444,11 @@ pub fn shutdown() {
     let old = PANEL.with(|c| c.borrow_mut().take());
     PANEL_HWND.store(0, Ordering::Relaxed);
     if let Some(p) = old {
+        if win::is_window(p.hwnd) {
+            win::destroy_window(p.hwnd);
+        }
+        // SAFETY: 面板窗口已销毁且不会再重绘，安全释放全部关联字体句柄。
         unsafe {
-            if IsWindow(Some(p.hwnd)).as_bool() {
-                let _ = DestroyWindow(p.hwnd);
-            }
             delete_fonts((p.font, p.bold, p.title_bold, p.small, p.small_bold));
         }
     }
@@ -469,9 +470,7 @@ fn flush_if_dirty() {
 
 fn repaint_self() {
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = InvalidateRect(Some(h), None, false);
-        }
+        win::invalidate(h, false);
     }
 }
 

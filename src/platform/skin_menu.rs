@@ -89,6 +89,7 @@ pub fn popup(hwnd: windows::Win32::Foundation::HWND) {
     refresh(false);
     let sub = SM.with(|m| m.borrow().as_ref().map(|s| s.sub.clone()));
     if let Some(sub) = sub {
+        // SAFETY: 在 UI 线程中传入有效宿主窗口句柄弹出 muda 角色子菜单。
         unsafe {
             sub.show_context_menu_for_hwnd(hwnd.0 as isize, None);
         }

@@ -38,7 +38,7 @@ pub fn wrap(text: &str, max_w: f32, mut width: impl FnMut(char) -> f32) -> Vec<S
         let mut lines: Vec<(String, f32)> = vec![(String::new(), 0.0)];
         for tok in tokens {
             let tw: f32 = tok.chars().map(&mut width).sum();
-            let (cur, cw) = lines.last_mut().unwrap();
+            let Some((cur, cw)) = lines.last_mut() else { continue };
             if *cw + tw <= max_w + 0.01 || cur.is_empty() && tw <= max_w {
                 cur.push_str(&tok);
                 *cw += tw;
@@ -49,7 +49,7 @@ pub fn wrap(text: &str, max_w: f32, mut width: impl FnMut(char) -> f32) -> Vec<S
                 // 超长单词：逐字硬断
                 for c in tok.chars() {
                     let w = width(c);
-                    let (cur, cw) = lines.last_mut().unwrap();
+                    let Some((cur, cw)) = lines.last_mut() else { continue };
                     if *cw + w > max_w + 0.01 && !cur.is_empty() {
                         lines.push((c.to_string(), w));
                     } else {
@@ -59,10 +59,10 @@ pub fn wrap(text: &str, max_w: f32, mut width: impl FnMut(char) -> f32) -> Vec<S
                 }
                 continue;
             }
-            let first = tok.chars().next().unwrap();
+            let Some(first) = tok.chars().next() else { continue };
             if no_line_start(first) {
                 // 把上一行最后一个 CJK 字带下来（不拆西文单词、不把空格带到行首）
-                let (cur, cw) = lines.last_mut().unwrap();
+                let Some((cur, cw)) = lines.last_mut() else { continue };
                 if cur.chars().count() > 1
                     && let Some(last) = cur.chars().next_back()
                     && is_cjk(last)
@@ -212,6 +212,7 @@ mod gdi {
 
     /// 系统里有没有这个字体（建一个看 GDI 实际给的是不是它，没装会被悄悄换成别的）
     fn installed(name: &str) -> bool {
+        // SAFETY: 创建临时兼容内存 DC 与逻辑字体以查询真实字体名，所有本地缓冲有效且返回前对称恢复并释放 GDI 资源。
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() { return false; }
@@ -241,6 +242,7 @@ mod gdi {
 
     impl Gdi {
         pub fn new() -> Option<Self> {
+            // SAFETY: CreateCompatibleDC(None) 创建与屏幕兼容的内存 DC，失败时返回无效句柄由下一行检查。
             let dc = unsafe { CreateCompatibleDC(None) };
             if dc.is_invalid() { return None; }
             Some(Self {
@@ -268,15 +270,23 @@ mod gdi {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let Ok(bmp) = (unsafe { CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }) else {
+            // SAFETY: self.dc 为有效兼容 DC，bmi 与 bits 均为当前栈帧有效变量，创建 32 位自上而下 DIB Section。
+            let bmp = unsafe { CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+            let Ok(bmp) = bmp else {
                 return false;
             };
             if bits.is_null() {
-                unsafe { let _ = DeleteObject(bmp.into()); }
+                // SAFETY: bmp 刚由 CreateDIBSection 创建且未选入任何 DC，可安全释放。
+                unsafe {
+                    let _ = DeleteObject(bmp.into());
+                }
                 return false;
             }
             if !self.dib_bmp.is_invalid() {
-                unsafe { let _ = DeleteObject(self.dib_bmp.into()); }
+                // SAFETY: 旧 dib_bmp 在每次 raster 结束时均已从 self.dc 选出，可安全销毁。
+                unsafe {
+                    let _ = DeleteObject(self.dib_bmp.into());
+                }
             }
             self.dib_bmp = bmp;
             self.dib_bits = bits as *mut u8;
@@ -291,6 +301,7 @@ mod gdi {
             let fp = &*FONT;
             let (fname, fw) = if bold { (&fp.bold, fp.bold_w) } else { (&fp.body, fp.body_w) };
             let face: Vec<u16> = fname.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: face 为以 NUL 结尾的 UTF-16 字体名缓冲，CreateFontW 仅只读访问该字符串。
             let f = unsafe {
                 CreateFontW(
                     -(px.round().max(1.0) as i32), 0, 0, 0,
@@ -301,7 +312,12 @@ mod gdi {
             };
             if f.is_invalid() { return f; }
             if self.fonts.len() > 16 {
-                for (_, old) in self.fonts.drain() { unsafe { let _ = DeleteObject(old.into()); } }
+                for (_, old) in self.fonts.drain() {
+                    // SAFETY: 缓存字体仅在单次 GDI 调用期间临时选入并已恢复，淘汰时未绑定到 DC，可安全释放。
+                    unsafe {
+                        let _ = DeleteObject(old.into());
+                    }
+                }
                 self.cells.clear();
             }
             self.fonts.insert(k, f);
@@ -313,6 +329,7 @@ mod gdi {
             if f.is_invalid() { return px * s.chars().count() as f32 * 0.6; }
             let w: Vec<u16> = s.encode_utf16().collect();
             let mut sz = SIZE::default();
+            // SAFETY: self.dc 与 f 均为有效 GDI 句柄，w 与 sz 在调用期间存活，测量后立即恢复原字体。
             unsafe {
                 let old = SelectObject(self.dc, f.into());
                 let _ = GetTextExtentPoint32W(self.dc, &w, &mut sz);
@@ -327,6 +344,7 @@ mod gdi {
             let f = self.font(px, bold);
             if f.is_invalid() { return px * 1.32; }
             let mut tm = TEXTMETRICW::default();
+            // SAFETY: self.dc 与 f 均为有效 GDI 句柄，tm 为栈上可写 TEXTMETRICW，查询后立即恢复原字体。
             unsafe {
                 let old = SelectObject(self.dc, f.into());
                 let _ = GetTextMetricsW(self.dc, &mut tm);
@@ -350,6 +368,7 @@ mod gdi {
             if f.is_invalid() { return None; }
             let stride = (self.dib_w as usize).checked_mul(4)?;
             let used_bytes = (h as usize).checked_mul(stride)?;
+            // SAFETY: ensure_dib 保证 self.dib_bits 指向至少 dib_w*dib_h*4 字节有效内存且 used_bytes 在界内，GdiFlush 后读取像素并在结束时恢复旧位图与字体。
             unsafe {
                 std::ptr::write_bytes(self.dib_bits, 0, used_bytes);
                 let old_bmp = SelectObject(self.dc, self.dib_bmp.into());
@@ -379,6 +398,7 @@ mod gdi {
 
     impl Drop for Gdi {
         fn drop(&mut self) {
+            // SAFETY: Drop 时不再有并发渲染访问，依次释放 DIB 位图、所有缓存字体与兼容内存 DC。
             unsafe {
                 if !self.dib_bmp.is_invalid() { let _ = DeleteObject(self.dib_bmp.into()); }
                 for (_, f) in self.fonts.drain() { let _ = DeleteObject(f.into()); }
