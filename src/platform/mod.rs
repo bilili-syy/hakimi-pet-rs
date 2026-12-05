@@ -1014,17 +1014,14 @@ fn on_update_results() {
             Ok(chk) if chk.newer => {
                 crate::core::log::log(&format!("update available: {} (current v{})", chk.info.tag, cur));
                 if manual {
-                    let body = if chk.info.notes.is_empty() {
-                        format!(
-                            "发现新版本 {}（当前 v{}）！\n\n是否现在打开 GitHub Releases 下载最新版？",
-                            chk.info.tag, cur
-                        )
-                    } else {
-                        format!(
-                            "发现新版本 {}（当前 v{}）！\n\n更新内容：\n{}\n\n是否现在打开 GitHub Releases 下载最新版？",
-                            chk.info.tag, cur, chk.info.notes
-                        )
-                    };
+                    let mut body = format!("发现新版本 {}（当前 v{}）！", chk.info.tag, cur);
+                    if !chk.info.notes.is_empty() {
+                        body.push_str(&format!("\n\n更新内容：\n{}", chk.info.notes));
+                    }
+                    if let Some(sha) = &chk.info.sha256 {
+                        body.push_str(&format!("\n\nSHA256 校验：\n{sha}"));
+                    }
+                    body.push_str("\n\n是否现在打开 GitHub Releases 下载最新版？");
                     let title = sys::wide("哈基米桌宠 · 发现新版本");
                     let msg = sys::wide(&body);
                     let r = unsafe {

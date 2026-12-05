@@ -648,15 +648,20 @@ mod tests {
         assert!(crate::services::tts::bundled_playable());
     }
 
-    /// 诊断：按 start() 里 Src::Mem 完全一样的方式解码一句内置台词，把样本写成 16 位 wav，
-    /// 另外按 48k 双声道（常见声卡格式）走一遍 rodio 的统一转换，看重采样/声道复制有没有问题。
-    /// `HAKIMI_DUMP_TEXT=再戳要挠你了喵！ HAKIMI_DUMP_DIR=... cargo test -- --ignored dump_bundled_line`
+    /// 离线解码 + 48k 双声道混音回归；设置 `HAKIMI_DUMP_DIR` 可保留输出 wav 供听音排查
     #[test]
-    #[ignore]
     fn dump_bundled_line() {
         use rodio::Source;
         let text = std::env::var("HAKIMI_DUMP_TEXT").unwrap_or_else(|_| "再戳要挠你了喵！".into());
-        let dir = std::path::PathBuf::from(std::env::var("HAKIMI_DUMP_DIR").unwrap_or_else(|_| ".".into()));
+        let keep = std::env::var("HAKIMI_DUMP_DIR").ok();
+        let dir = match &keep {
+            Some(d) => std::path::PathBuf::from(d),
+            None => {
+                let d = std::env::temp_dir().join(format!("hk-audio-dump-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&d);
+                d
+            }
+        };
         let t = crate::core::config::TtsConfig::default();
         let bytes = crate::services::tts::bundled(&t, &text).expect("bundled line").to_vec();
         let len = bytes.len() as u64;
@@ -666,7 +671,7 @@ mod tests {
         let dec = build(bytes.clone());
         let (sr, ch): (u32, u16) = (dec.sample_rate().into(), dec.channels().into());
         let raw: Vec<f32> = dec.collect();
-        println!("decoded: {sr} Hz, {ch} ch, {} samples, {:.3}s", raw.len(), raw.len() as f64 / f64::from(sr) / f64::from(ch));
+        assert!(!raw.is_empty());
         write_wav(&dir.join("rodio_raw.wav"), sr, ch, &raw);
         // 和真机一样：Player 接到 48k 双声道的 mixer 上，从 mixer 输出端拉样本（声卡就是这么拉的）
         let (mixer, out) = rodio::mixer::mixer(2.try_into().unwrap(), 48_000.try_into().unwrap());
@@ -675,8 +680,11 @@ mod tests {
         player.append(build(bytes));
         let conv: Vec<f32> = out.take(96_000 * 4).collect();
         let last = conv.iter().rposition(|s| s.abs() > 1e-4).unwrap_or(0);
-        println!("via mixer 48k/2ch: last non-silent sample at {:.3}s, player empty={}", last as f64 / 96_000.0, player.empty());
+        assert!(last > 0, "mixer output must contain non-silent audio");
         write_wav(&dir.join("rodio_48k_stereo.wav"), 48_000, 2, &conv);
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn write_wav(path: &std::path::Path, sr: u32, ch: u16, samples: &[f32]) {
@@ -703,7 +711,7 @@ mod tests {
     /// 真开声卡（音量 0，不出声）：验证 play → AudioDone、stop → AudioDone。
     /// `cargo test -- --ignored audio_device` 手动跑；CI/无声卡环境跳过。
     #[test]
-    #[ignore]
+    #[ignore = "requires physical audio output device (unavailable on headless CI)"]
     fn audio_device_roundtrip() {
         use crate::types::{AppEvent, Audio, EventSender};
         use std::sync::mpsc::channel;

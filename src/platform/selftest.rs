@@ -108,7 +108,7 @@ impl Handler for Fake {
 }
 
 #[test]
-#[ignore]
+#[ignore = "interactive desktop GUI E2E test; contends for single-instance mutex"]
 fn selftest() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let l2 = log.clone();

@@ -348,12 +348,32 @@ mod tests {
         assert!(!sync(&mut c));
     }
 
-    /// 手动看效果：HAKIMI_SNAP=skin.png cargo test skin_snapshot -- --ignored
+    /// 离线验证 examples/skins/demo 角色包各表情加载（不修改全局激活皮肤，并发测试安全）
+    #[test]
+    fn demo_skin_loads_offline() {
+        let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("skins").join("demo");
+        let skin = load_dir(&demo).expect("examples/skins/demo must load");
+        let mut cache = SpriteCache::new(8);
+        for f in [Face::Idle, Face::Blink, Face::Happy] {
+            let (_, pm) = base_of(&mut cache, &skin, f, 200, 293).expect("demo face must render");
+            assert_eq!((pm.width(), pm.height()), (200, 293));
+        }
+    }
+
+    /// 手动看效果：HAKIMI_SNAP=skin.png cargo test skin_snapshot -- --ignored --test-threads=1
     /// 用 examples/skins/demo 画 待机 / 眨眼(叠加层) / 开心 / 坐（没画 → 回退哈基米）
     #[test]
-    #[ignore]
+    #[ignore = "mutates process-global active skin for visual sheet dump; run with --ignored --test-threads=1"]
     fn skin_snapshot() {
-        let out = std::env::var("HAKIMI_SNAP").unwrap_or_else(|_| "skin.png".into());
+        let keep = std::env::var("HAKIMI_SNAP").ok();
+        let tmp_dir = std::env::temp_dir().join(format!("hk-skin-snap-{}", std::process::id()));
+        let out = match &keep {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                let _ = std::fs::create_dir_all(&tmp_dir);
+                tmp_dir.join("skin.png")
+            }
+        };
         let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("skins").join("demo");
         crate::core::skin::activate_for_test(Some(load_dir(&demo).unwrap()));
         let mut r = crate::render::Renderer::new();
@@ -366,6 +386,10 @@ mod tests {
         }
         crate::core::skin::activate_for_test(None);
         sheet.save_png(&out).unwrap();
+        assert!(out.metadata().unwrap().len() > 100);
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 
     #[test]

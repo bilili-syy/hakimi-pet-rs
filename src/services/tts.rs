@@ -1342,7 +1342,7 @@ mod live_tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "requires HAKIMI_LIVE=1, valid MiMo API key, internet, and audio device"]
     fn live_latency() {
         if std::env::var_os("HAKIMI_LIVE").is_none() { return; }
         let Some(base) = cfg() else { return println!("no MiMo key, skipped") };

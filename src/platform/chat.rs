@@ -796,7 +796,7 @@ mod tests {
     /// 在真桌面上跑并截图：`cargo test chat_box_visual -- --ignored --nocapture`
     /// HAKIMI_CHAT_AT="x,y" 指定宠物窗口左上角（物理像素），默认 (800,300)
     #[test]
-    #[ignore]
+    #[ignore = "manual interactive GUI visual check on desktop"]
     fn chat_box_visual() {
         let scale = 1.5f32;
         super::super::SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);

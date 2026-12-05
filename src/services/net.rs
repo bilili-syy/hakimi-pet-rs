@@ -324,7 +324,7 @@ mod sys_tests {
     /// 真联网（走系统代理）：假 Key 打 MiMo TTS（国内直连可达），应该拿到 4xx，而不是 TLS/网络错误。
     /// `cargo test -- --ignored live_mimo` 手动跑。不读写 config.json。
     #[test]
-    #[ignore]
+    #[ignore = "requires live internet access to api.xiaomimimo.com"]
     fn live_mimo_bad_key() {
         let proxy = super::system_proxy().and_then(|s| super::normalize(&s)).unwrap_or_default();
         let agent = super::build(&proxy, 30);
