@@ -157,7 +157,7 @@ pub fn chat_blocking_id(req_id: u64, user_text: &str, ctx: &ChatCtx) -> ChatRepl
             ChatReply { ok: true, need_key: false, text: reply }
         }
         Err(e) => {
-            crate::core::log::log(&format!("ai error {}", redact(&e.detail, &c.api_key)));
+            crate::core::log::log_error_dedup("ai error", &e.detail, &[&c.api_key]);
             ChatReply { ok: false, need_key: false, text: e.user_text().into() }
         }
     }
@@ -255,7 +255,7 @@ pub fn roast_blocking_id(req_id: u64, png: &[u8], ctx: &ChatCtx) -> ChatReply {
             ChatReply { ok: true, need_key: false, text: reply }
         }
         Err(e) => {
-            crate::core::log::log(&format!("ai roast error {}", redact(&e.detail, &c.api_key)));
+            crate::core::log::log_error_dedup("ai roast error", &e.detail, &[&c.api_key]);
             let d = e.detail.to_ascii_lowercase();
             let auth_err = d.contains("api key") || d.contains("api_key") || d.contains("unauthorized") || d.contains("invalid key");
             let text = if matches!(e.kind, ErrKind::Status(400 | 415 | 422)) && !auth_err {
@@ -474,8 +474,7 @@ fn post_t(url: &str, headers: &[(&str, &str)], body: &Value, timeout: u64, key: 
                 v => Some(v.to_string()),
             }))
             .unwrap_or_else(|| text.chars().take(200).collect());
-        let safe_msg = super::net::redact_key(&msg, key);
-        let short: String = safe_msg.trim().chars().take(200).collect();
+        let short = crate::core::log::sanitize_error(&msg, &[key], crate::core::log::ERROR_MAX_CHARS);
         return Err(AiError { kind: ErrKind::Status(status), detail: format!("HTTP {status}: {short}") });
     }
     let json = json.ok_or_else(|| AiError::other("bad json"))?;
@@ -763,7 +762,7 @@ pub fn ask_once_reply(system: &str, user: &str, max_tokens: u32) -> Result<Strin
         return Err(ChatReply { ok: true, need_key: false, text: FULL_LINES[fastrand::usize(..FULL_LINES.len())].into() });
     }
     ask_once_inner(&c, system, user, max_tokens).map_err(|e| {
-        crate::core::log::log(&format!("memo ai error {}", redact(&e.detail, key)));
+        crate::core::log::log_error_dedup("memo ai error", &e.detail, &[key]);
         ChatReply { ok: false, need_key: false, text: e.user_text().into() }
     })
 }

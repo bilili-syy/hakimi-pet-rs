@@ -36,7 +36,14 @@ const CACHE_EXTS: [&str; 2] = ["mp3", "wav"];
 const WAV_MIGRATION_MARKER: &str = ".wav-migrated-v1";
 /// 预热最多多少条（main.js 里 items.slice(0, 300)）
 pub const MAX_PREWARM: usize = 300;
-const COOLDOWN: Duration = Duration::from_secs(10);
+const COOLDOWN_BASE_SECS: u64 = 10;
+const COOLDOWN_MAX_SECS: u64 = 60;
+
+/// 连续 429 限流指数退避：10s → 20s → 40s → 60s 上限
+fn cooldown_for_streak(streak: u32) -> Duration {
+    let shift = streak.saturating_sub(1).min(4);
+    Duration::from_secs((COOLDOWN_BASE_SECS.saturating_mul(1u64 << shift)).min(COOLDOWN_MAX_SECS))
+}
 /// MiMo 流式 pcm16 的采样率（单声道 16 位）
 pub const STREAM_RATE: u32 = 24_000;
 /// 流式请求整次的超时（秒）。长句 ~10 秒音频实测 3 秒收完
@@ -441,6 +448,7 @@ struct State {
     /// 等着发的前台请求（只留最新一条）
     fg: Option<Job>,
     cooldown_until: Option<Instant>,
+    rate_limit_streak: u32,
     last_fg: Option<Instant>,
     warm: VecDeque<(String, Option<VoiceMood>)>,
     /// 下一次预热的时间；None = 预热没在跑
@@ -454,6 +462,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     pending: Vec::new(),
     fg: None,
     cooldown_until: None,
+    rate_limit_streak: 0,
     last_fg: None,
     warm: VecDeque::new(),
     warm_at: None,
@@ -475,6 +484,19 @@ fn answer(seq: u64, audio: Option<Vec<u8>>) {
 }
 
 fn is_pending(seq: u64) -> bool { state().pending.iter().any(|p| p.0 == seq) }
+
+fn record_429() -> u64 {
+    let mut st = state();
+    st.rate_limit_streak = st.rate_limit_streak.saturating_add(1);
+    let wait = cooldown_for_streak(st.rate_limit_streak);
+    st.cooldown_until = Some(Instant::now() + wait);
+    wait.as_secs()
+}
+
+fn clear_429_streak() {
+    let mut st = state();
+    st.rate_limit_streak = 0;
+}
 
 fn in_cooldown(st: &State) -> bool { st.cooldown_until.is_some_and(|t| Instant::now() < t) }
 
@@ -689,7 +711,7 @@ fn run_fg(job: Job) {
         Ok(None) => crate::core::log::trace(&format!("voice stream done {}", job.text)),
         Err(f) => {
             if is_pending(job.seq) && f.msg != "superseded" {
-                crate::core::log::log(&format!("tts error {}（这句不出声，只显示文字）", redact(&f.msg, &job.t.api_key)));
+                crate::core::log::log_error_dedup("tts error", &f.msg, &[&job.t.api_key]);
             }
             answer(job.seq, None);
         }
@@ -782,15 +804,16 @@ fn request_stream(job: &Job, attempt: u32) -> Result<Option<Vec<u8>>, Fail> {
     })?;
     lat::mark(job.token, &format!("headers (HTTP {status})"));
     if status == 429 {
-        state().cooldown_until = Some(Instant::now() + COOLDOWN);
-        return Err(Fail { retry: false, msg: "HTTP 429（限流，冷却 10 秒）".into() });
+        let secs = record_429();
+        return Err(Fail { retry: false, msg: format!("HTTP 429（限流，冷却 {secs} 秒）") });
     }
     if !(200..300).contains(&status) {
         let mut text = String::new();
         let _ = std::io::Read::read_to_string(&mut std::io::Read::take(reader, 4096), &mut text);
-        let snippet: String = text.chars().take(200).collect();
+        let snippet = crate::core::log::sanitize_error(&text, &[key], crate::core::log::ERROR_MAX_CHARS);
         return Err(Fail { retry: status >= 500, msg: format!("HTTP {status}: {snippet}") });
     }
+    clear_429_streak();
     let out = drain_sse_stream(
         std::io::BufReader::new(reader),
         || state().abort_seq >= job.seq,
@@ -815,7 +838,7 @@ fn request_stream(job: &Job, attempt: u32) -> Result<Option<Vec<u8>>, Fail> {
         // 播到一半断了：已经收到的照样放完，不进缓存
         (true, Some(e)) => {
             crate::core::usage::add_tts_chars(job.text.chars().count() as u64);
-            crate::core::log::log(&format!("tts stream cut off after {chunks} chunks: {}", redact(&e, &t.api_key)));
+            crate::core::log::log_error_dedup(&format!("tts stream cut off ({chunks} chunks)"), &e, &[&t.api_key]);
             Ok(None)
         }
         (false, e) => Err(Fail { retry: attempt == 0 && out.retryable_err, msg: e.unwrap_or_else(|| "no audio in stream".into()) }),
@@ -895,13 +918,14 @@ fn request_once_at(t: &TtsConfig, text: &str, mood: Option<VoiceMood>, timeout_s
         msg: if matches!(e, ureq::Error::Timeout(_)) { "timeout".into() } else { e.to_string() },
     })?;
     if status == 429 {
-        state().cooldown_until = Some(Instant::now() + COOLDOWN);
-        return Err(Fail { retry: false, msg: "HTTP 429（限流，冷却 10 秒）".into() });
+        let secs = record_429();
+        return Err(Fail { retry: false, msg: format!("HTTP 429（限流，冷却 {secs} 秒）") });
     }
     if !(200..300).contains(&status) {
-        let snippet: String = text_body.chars().take(200).collect();
+        let snippet = crate::core::log::sanitize_error(&text_body, &[t.api_key.trim()], crate::core::log::ERROR_MAX_CHARS);
         return Err(Fail { retry: status >= 500, msg: format!("HTTP {status}: {snippet}") });
     }
+    clear_429_streak();
     let json: Value = serde_json::from_str(&text_body).map_err(|e| Fail { retry: true, msg: e.to_string() })?;
     drop(text_body);
     let b64 = json
@@ -973,7 +997,8 @@ fn sovits_request(t: &TtsConfig, text: &str, timeout_secs: u64) -> Result<Vec<u8
         msg: if matches!(e, ureq::Error::Timeout(_)) { "timeout".into() } else { format!("sovits: {e}") },
     })?;
     if !(200..300).contains(&status) {
-        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
+        let raw = String::from_utf8_lossy(&bytes);
+        let snippet = crate::core::log::sanitize_error(&raw, &[], crate::core::log::ERROR_MAX_CHARS);
         return Err(Fail { retry: false, msg: format!("HTTP {status}: {snippet}") });
     }
     if bytes.len() < 64 || !super::audio::can_decode(&bytes) {
@@ -1184,6 +1209,11 @@ mod stream_tests {
     fn redact_key() {
         assert_eq!(redact("bad key sk-abcdef123 here", "sk-abcdef123"), "bad key *** here");
         assert_eq!(redact("x", ""), "x");
+        assert_eq!(cooldown_for_streak(1).as_secs(), 10);
+        assert_eq!(cooldown_for_streak(2).as_secs(), 20);
+        assert_eq!(cooldown_for_streak(3).as_secs(), 40);
+        assert_eq!(cooldown_for_streak(4).as_secs(), 60);
+        assert_eq!(cooldown_for_streak(9).as_secs(), 60);
     }
 
     #[test]
