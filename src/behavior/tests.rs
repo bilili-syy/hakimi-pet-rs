@@ -620,6 +620,22 @@ fn screen_roast_waits_like_chat() {
 }
 
 #[test]
+fn roast_hotkey_conflict_bubble_clicks_open_general_settings() {
+    let mut b = mk();
+    tick(&mut b, 3000);
+    let msg = crate::platform::roast::conflict_bubble_text("Ctrl+Alt+K");
+    ev(&mut b, AppEvent::RoastNote(msg.clone()), 3500);
+    assert_eq!(b.scene.bubble.as_ref().unwrap().text, msg);
+    b.set_ui(UiInfo { bubble: Some(Rect { x: 10.0, y: 10.0, w: 180.0, h: 48.0 }), status: None, bubble_overflow: false });
+    let out = ev(
+        &mut b,
+        AppEvent::Mouse(MouseEv::Down { button: Button::Left, x: 50.0, y: 24.0, sx: 50, sy: 24 }),
+        3600,
+    );
+    assert!(out.contains(&WinCmd::OpenSettingsPage(2)), "clicking conflict bubble must open General settings page: {out:?}");
+}
+
+#[test]
 fn req_id_cancel_never_swallows_newer_reply_and_dance_stops_on_song_or_fullscreen() {
     let mut b = mk();
     tick(&mut b, 3_000);

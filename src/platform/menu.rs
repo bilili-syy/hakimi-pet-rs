@@ -139,8 +139,10 @@ pub struct Ctx {
     pub pomo_left: Option<u32>,
     /// 看屏吐槽现在不能用的原因（None = 能用）
     pub roast_block: Option<&'static str>,
-    /// 看屏吐槽热键 Ctrl+Alt+K 是否被其他软件占用
+    /// 看屏吐槽热键是否被其他软件占用
     pub roast_conflict: bool,
+    /// 当前配置的看屏吐槽热键显示文本（None = 已关闭全局热键）
+    pub roast_hotkey: Option<String>,
     /// 当前是否正在等 AI 回复
     pub chat_waiting: bool,
     /// 是否已经有过可以复制的气泡文字
@@ -178,8 +180,14 @@ pub fn label(id: &str, c: &Ctx) -> Option<String> {
         "chat" => Some(if c.chat_waiting { "⏹ 停止等待回复（Esc）".into() } else { "💬 和哈基米聊天".into() }),
         "roast" => Some(match c.roast_block {
             Some(why) => format!("👀 看屏吐槽（{why}）"),
-            None if c.roast_conflict => "👀 看屏吐槽（热键被占用，点此触发）".into(),
-            None => "👀 看屏吐槽（Ctrl+Alt+K）".into(),
+            None if c.roast_conflict => match &c.roast_hotkey {
+                Some(k) => format!("👀 看屏吐槽（{k} 被占用，点此触发）"),
+                None => "👀 看屏吐槽（热键被占用，点此触发）".into(),
+            },
+            None => match &c.roast_hotkey {
+                Some(k) => format!("👀 看屏吐槽（{k}）"),
+                None => "👀 看屏吐槽".into(),
+            },
         }),
         "visible" => Some(if c.visible { "🙈 先藏起来" } else { "👀 叫她出来" }.into()),
         VOLUME_TITLE => Some(if c.muted {
@@ -442,6 +450,7 @@ fn ctx_now() -> Ctx {
         pomo_left: pomodoro_left(),
         roast_block: super::roast::blocked(),
         roast_conflict: super::roast::hotkey_conflict(),
+        roast_hotkey: super::roast::active_hotkey_label(),
         chat_waiting: super::chat::is_busy(),
         has_bubble: super::has_copyable_bubble(),
         voice_pct,
@@ -685,6 +694,7 @@ mod tests {
             pomo_left: None,
             roast_block: None,
             roast_conflict: false,
+            roast_hotkey: Some("Ctrl+Alt+K".into()),
             chat_waiting: false,
             has_bubble: false,
             voice_pct: 75,
@@ -727,7 +737,10 @@ mod tests {
         assert_eq!(label("pomo:stop", &c).unwrap(), "结束番茄钟（还剩 12 分钟）");
         assert_eq!(label(POMO_TITLE, &c).unwrap(), "🍅 番茄钟（还剩 12 分钟）");
         assert_eq!(label(TOOLS_TITLE, &c).unwrap(), "🧰 工具（🍅 剩 12 分钟）");
-        assert_eq!(label("roast", &c).unwrap(), "👀 看屏吐槽（热键被占用，点此触发）");
+        assert_eq!(label("roast", &c).unwrap(), "👀 看屏吐槽（Ctrl+Alt+K 被占用，点此触发）");
+        c.roast_conflict = false;
+        c.roast_hotkey = None;
+        assert_eq!(label("roast", &c).unwrap(), "👀 看屏吐槽");
         assert!(!enabled("pomo:25", &c) && enabled("pomo:stop", &c) && enabled("copybubble", &c));
         assert_eq!(label("chat", &c).unwrap(), "💬 和哈基米聊天");
         c.chat_waiting = true;

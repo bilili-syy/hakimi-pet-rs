@@ -152,6 +152,7 @@ const ID_USAGE: i32 = 169;
 const ID_AUTOSTART: i32 = 150;
 const ID_FS_HIDE: i32 = 166;
 const ID_ROAST: i32 = 173;
+const ID_ROAST_HOTKEY: i32 = 177;
 const ID_CODING_HOOK: i32 = 174;
 const ID_CODING_STATUS: i32 = 175;
 const ID_STREAM_PRIVACY: i32 = 176;
@@ -893,8 +894,11 @@ impl Dlg {
         self.hint(p, "高级：摸鱼关键词、进程名等在设置文件里改，改完点「重新读取设置文件」。", [X0, 394.0, W - X0 - 16.0, 40.0]);
         self.button(p, ID_UPDATE, "检查更新", 0, [X0, 438.0, 170.0, 30.0]);
         self.add(p, w!("STATIC"), &format!("当前版本 v{}", crate::services::update::CURRENT), SS_CENTERIMAGE, 0, ID_UPDATE_RESULT, [X0 + 182.0, 438.0, W - X0 - 198.0, 30.0]);
-        // 看屏吐槽（默认关）：模型不能看图时灰掉，文字说明原因
-        self.button(p, ID_ROAST, ROAST_ON, BS_AUTOCHECKBOX, [X0, 474.0, W - X0 - 16.0, 24.0]);
+        // 看屏吐槽（默认关）：模型不能看图时灰掉；右侧可改全局热键或设为关闭
+        self.button(p, ID_ROAST, ROAST_ON, BS_AUTOCHECKBOX, [X0, 474.0, 206.0, 24.0]);
+        self.label(p, "热键", [X0 + 210.0, 474.0, 32.0, 24.0]);
+        let rhk = self.combo(p, ID_ROAST_HOTKEY, true, [X0 + 244.0, 474.0, W - (X0 + 244.0) - 16.0, 0.0]);
+        combo_fill(rhk, &super::roast::HOTKEY_PRESETS.map(|x| x.1));
         // 一键接入编码助手（Claude Code / Codex 通知回调，立即写配置并备份，随时可撤销）
         self.button(p, ID_CODING_HOOK, "接入编码助手", 0, [X0, 504.0, 146.0, 30.0]);
         self.add(p, w!("STATIC"), "", 0, 0, ID_CODING_STATUS, [X0 + 156.0, 504.0, W - X0 - 172.0, 32.0]);
@@ -981,6 +985,12 @@ impl Dlg {
         set_checked(self.c(ID_AUTOSTART), autostart);
         set_checked(self.c(ID_FS_HIDE), c.fullscreen_hide);
         set_checked(self.c(ID_ROAST), c.screen_roast);
+        let hk_box = self.c(ID_ROAST_HOTKEY);
+        let norm_hk = super::roast::normalize_hotkey(&c.roast_hotkey).unwrap_or_else(|| c.roast_hotkey.trim().to_string());
+        match super::roast::HOTKEY_PRESETS.iter().position(|x| x.0 == norm_hk) {
+            Some(i) => combo_set(hk_box, i),
+            None => set_text(hk_box, &norm_hk),
+        }
         set_checked(self.c(ID_STREAM_PRIVACY), c.stream_privacy);
         self.update_roast();
         self.update_coding_hooks(None);
@@ -1037,7 +1047,9 @@ impl Dlg {
         let model = get_text(self.c(ID_MODEL));
         let ok = model.trim().is_empty() || crate::services::ai::vision_ok(PRESETS[self.preset].provider, model.trim());
         let h = self.c(ID_ROAST);
+        let hk_h = self.c(ID_ROAST_HOTKEY);
         enable(h, ok);
+        enable(hk_h, ok && checked(h));
         let text = if !ok {
             ROAST_NO
         } else if checked(h) && super::roast::hotkey_conflict() {
@@ -1186,6 +1198,8 @@ impl Dlg {
         let autostart = checked(self.c(ID_AUTOSTART));
         c.fullscreen_hide = checked(self.c(ID_FS_HIDE));
         c.screen_roast = checked(self.c(ID_ROAST));
+        c.roast_hotkey = super::roast::normalize_hotkey(&get_text(self.c(ID_ROAST_HOTKEY)))
+            .ok_or((2, "「看屏吐槽热键」格式不对，请选预设或填如 Ctrl+Alt+R（留空 = 关闭热键）".to_string()))?;
         c.stream_privacy = checked(self.c(ID_STREAM_PRIVACY));
         c.scale = SCALES[combo_sel(self.c(ID_SCALE)).min(SCALES.len() - 1)].0;
         c.fps = FPS[combo_sel(self.c(ID_FPS)).min(FPS.len() - 1)].0;
@@ -1273,15 +1287,15 @@ fn differs(a: &Config, b: &Config) -> bool {
             (c.weather_city.clone(), c.birthday.clone()),
             (c.moyu.enabled, c.moyu.minutes, c.moyu.pomodoro_minutes, c.reminders.water, c.reminders.stand_up),
             c.reminders.off_work.clone(),
-            (c.fullscreen_hide, c.daily_food_cap, c.screen_roast, c.stream_privacy),
+            (c.fullscreen_hide, c.daily_food_cap, c.screen_roast, c.roast_hotkey.clone(), c.stream_privacy),
         )
     };
     pick(a) != pick(b)
 }
 
-const ROAST_ON: &str = "看屏吐槽（Ctrl+Alt+K，先看缩略图确认才发，不存盘）";
-const ROAST_CONFLICT: &str = "看屏吐槽（⚠️ Ctrl+Alt+K 热键被占用，可用右键菜单触发）";
-const ROAST_NO: &str = "看屏吐槽（当前模型不能看图，换 Gemini 等）";
+const ROAST_ON: &str = "看屏吐槽（先确认不存盘）";
+const ROAST_CONFLICT: &str = "看屏吐槽（⚠️ 热键被占用，请换键）";
+const ROAST_NO: &str = "看屏吐槽（当前模型不能看图）";
 const X0: f32 = 140.0;
 const LW: f32 = 84.0;
 const FX: f32 = 228.0;

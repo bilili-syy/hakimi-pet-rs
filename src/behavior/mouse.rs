@@ -16,6 +16,9 @@ impl Behavior {
                 Zone::Bubble => {
                     if self.memo_ringing() {
                         let _ = self.memo_poke();
+                    } else if let Some(page) = self.bubble.as_mut().and_then(|b| b.click_settings_page.take()) {
+                        self.dismiss_bubble();
+                        self.cmds.push(WinCmd::OpenSettingsPage(page));
                     } else if !self.waiting && !self.cv_click_bubble() {
                         // 显示满 250ms 的普通气泡：左键一点即收起（避免刚弹出来误触）
                         if self.bubble.as_ref().is_some_and(|b| self.now.saturating_sub(b.shown) >= 250) {

@@ -169,8 +169,10 @@ pub struct Config {
     pub fullscreen_hide: bool,
     /// 每天最多吃多少「粮食」（云端聊天 token + MiMo 语音字数）；0 = 不限。到了先降级，不直接停
     pub daily_food_cap: u64,
-    /// 看屏吐槽：Ctrl+Alt+K 截前台窗口给她看（默认关；截图只在内存里，确认后发给聊天模型）
+    /// 看屏吐槽：截前台窗口给她看（默认关；截图只在内存里，确认后发给聊天模型）
     pub screen_roast: bool,
+    /// 看屏吐槽全局热键（默认 "Ctrl+Alt+K"；留空或 "off"/"关闭" = 不注册全局热键，仅从菜单触发）
+    pub roast_hotkey: String,
     /// 录屏 / 直播隐私保护（默认开）：检测到 OBS / 直播姬 / 抖音直播伴侣在运行时，暂缓主动提起私人记忆与生日
     pub stream_privacy: bool,
     /// 聊天「打开程序」安全白名单（键=口令/别名，值=本机 .exe 绝对路径；打开前仍会弹确认框，禁止命令行解释器）
@@ -216,6 +218,7 @@ impl Default for Config {
             fullscreen_hide: true,
             daily_food_cap: 0,
             screen_roast: false,
+            roast_hotkey: "Ctrl+Alt+K".into(),
             stream_privacy: true,
             allowed_apps: std::collections::BTreeMap::new(),
             extra,
@@ -643,6 +646,9 @@ mod tests {
     fn new_fields_default_and_clamp() {
         let c = parse("{}");
         assert!(c.tts.chat_voice_reply);
+        assert_eq!(c.roast_hotkey, "Ctrl+Alt+K");
+        assert_eq!(parse(r#"{"roastHotkey":""}"#).roast_hotkey, "");
+        assert_eq!(parse(r#"{"roastHotkey":"Ctrl+Alt+R"}"#).roast_hotkey, "Ctrl+Alt+R");
         assert_eq!(c.weather_city, "");
         assert!((c.scale - 1.0).abs() < 1e-6);
         assert!((parse(r#"{"scale":9}"#).scale - 2.0).abs() < 1e-6);

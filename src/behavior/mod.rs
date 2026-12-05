@@ -160,6 +160,8 @@ struct Bubble {
     token: u64,
     /// 用户用滚轮手动翻到的位置（0..=1），None = 自动慢滚
     manual_scroll: Option<f32>,
+    /// 点击该气泡时要打开的设置页（如看屏吐槽热键冲突提示 → 常规页 2）
+    click_settings_page: Option<u8>,
 }
 
 impl Bubble {
@@ -487,10 +489,14 @@ impl Behavior {
             AppEvent::ScreenRoast(png) => self.on_roast(png),
             AppEvent::RoastNote(t) => {
                 if !self.memo_ringing() {
+                    let is_hotkey_conflict = t.contains(crate::platform::roast::CONFLICT_HINT_MARKER);
                     self.play(Shot::Shake);
                     self.fx(FxKind::Sweat, 1);
                     self.set_state(St::Sweat, None);
-                    self.say_opts(&t, 3200, false, SpeakKind::Line);
+                    self.say_opts(&t, if is_hotkey_conflict { 9000 } else { 3200 }, false, SpeakKind::Line);
+                    if is_hotkey_conflict && let Some(b) = &mut self.bubble {
+                        b.click_settings_page = Some(2);
+                    }
                     self.hold_timer(2400, StateAct::Set(St::Idle, Some((5000.0, 9000.0))));
                 }
             }
@@ -797,6 +803,10 @@ impl Behavior {
                 if self.is_busy_for_interruption() || self.sense.quiet {
                     return;
                 }
+                if self.bubble_fade.on && self.bubble.as_ref().is_some_and(|b| b.click_settings_page.is_some()) {
+                    self.later(5000, Later::Greet);
+                    return;
+                }
                 // 先判节日与深夜，避免节日/深夜问候白白消耗早/午/晚问候槽位
                 let fest = self.festive_line();
                 let line = if let Some(f) = fest.clone() {
@@ -931,7 +941,7 @@ impl Behavior {
                 crate::platform::set_has_copyable_bubble(true);
             }
         }
-        self.bubble = Some(Bubble { text, shown: self.now, hide_at, dur, token, manual_scroll: None });
+        self.bubble = Some(Bubble { text, shown: self.now, hide_at, dur, token, manual_scroll: None, click_settings_page: None });
         self.bubble_fade.set(true, self.now);
     }
 
