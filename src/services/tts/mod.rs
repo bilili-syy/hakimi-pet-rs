@@ -644,7 +644,12 @@ mod live_tests {
     use std::sync::mpsc::{Receiver, channel};
 
     fn cfg() -> Option<TtsConfig> {
-        let text = std::fs::read_to_string(crate::core::paths::config_file()).ok()?;
+        let path = std::env::var_os(crate::core::paths::DATA_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("hakimi-pet")))?
+            .join("config.json");
+        let text = std::fs::read_to_string(path).ok()?;
         let t = crate::core::config::parse(&text).tts;
         (!t.api_key.trim().is_empty()).then_some(t)
     }

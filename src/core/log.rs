@@ -25,7 +25,9 @@ struct Sink {
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 fn open_sink(path: PathBuf) -> Option<Sink> {
-    let _ = std::fs::create_dir_all(super::paths::data_dir());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let mut len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if len >= MAX_BYTES {
         let _ = std::fs::rename(&path, path.with_extension("log.old"));
