@@ -7,6 +7,7 @@ pub mod memo;
 pub mod memory;
 pub mod paths;
 pub mod save;
+pub mod secret;
 pub mod session;
 pub mod skin;
 pub mod skin_import;

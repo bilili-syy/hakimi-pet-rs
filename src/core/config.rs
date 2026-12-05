@@ -258,7 +258,39 @@ pub fn merge(saved: &Value) -> Config {
     obj.insert("moyu".into(), sub::<MoyuConfig>(saved.get("moyu")));
     let mut c: Config = lenient(obj);
     sanitize(&mut c);
+    decrypt_keys(&mut c);
     c
+}
+
+fn decrypt_one(field: &str, val: &mut String) {
+    if !super::secret::is_protected(val) {
+        return;
+    }
+    match super::secret::unprotect(val) {
+        Ok(plain) => *val = plain,
+        Err(e) => {
+            super::log::log(&format!("config {field} 解密失败（{e}），已回退为空"));
+            val.clear();
+        }
+    }
+}
+
+fn decrypt_keys(c: &mut Config) {
+    decrypt_one("apiKey", &mut c.api_key);
+    decrypt_one("tts.apiKey", &mut c.tts.api_key);
+}
+
+fn encrypt_one(field: &str, val: &mut String) {
+    if val.is_empty() || super::secret::is_protected(val) {
+        return;
+    }
+    match super::secret::protect(val) {
+        Ok(enc) => *val = enc,
+        Err(e) => {
+            super::log::log(&format!("config {field} 加密失败（{e}），未写入明文"));
+            val.clear();
+        }
+    }
 }
 
 /// 0..=1 音量夹取（NaN/无穷退回 fallback）
@@ -344,21 +376,81 @@ pub fn get() -> Config {
 
 /// 从文件读取（不加锁，供 reload/update 持有写锁时复用）
 fn load_from_disk() -> Config {
-    let path = super::paths::config_file();
+    let c = load_from_disk_in(&super::paths::data_dir());
+    publish(&c);
+    c
+}
+
+/// 在指定数据目录载入 `config.json`：自动解密 `dpapi:` 密文、迁移旧明文并原子写回，同时迁移同目录 `config.json*.bak` 里的明文 Key。
+pub(crate) fn load_from_disk_in(dir: &std::path::Path) -> Config {
+    let path = dir.join("config.json");
     let c = match std::fs::read_to_string(&path) {
         Ok(s) => {
             if !s.trim().is_empty() && serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).is_err() {
-                // 原版这里会直接用默认模板覆盖；多留一份备份，免得手滑写坏 JSON 丢掉 Key
-                let _ = std::fs::write(path.with_extension("json.bak"), &s);
+                // 备份损坏的 config.json 前先把明文 Key 加密，避免 .bak 残留明文
+                let (safe_bak, _) = super::secret::protect_raw_json_api_keys(&s);
+                let _ = super::save::write_atomic(&path.with_extension("json.bak"), safe_bak.as_bytes());
                 super::log::log("config.json 不是合法 JSON，已备份为 config.json.bak 并恢复默认");
             }
             parse(&s)
         }
         Err(_) => Config::default(),
     };
-    write(&c);
-    publish(&c);
+    write_to(&path, &c);
+    migrate_backup_files_in(dir);
     c
+}
+
+/// 扫描数据目录里的 `config.json*.bak`（含 `config.json.bak`、`config.json.before-local-ai.bak`），将残留明文 apiKey 迁移为 DPAPI 密文。
+pub(crate) fn migrate_backup_files_in(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.starts_with("config.json") || !name.ends_with(".bak") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+        let (protected, changed) = protect_backup_text(&raw);
+        if changed {
+            if let Err(e) = super::save::write_atomic(&p, protected.as_bytes()) {
+                super::log::log(&format!("config backup migrate failed ({name}): {e}"));
+            } else {
+                super::log::log(&format!("migrated plaintext apiKey in {name} to DPAPI"));
+            }
+        }
+    }
+}
+
+fn protect_backup_text(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Ok(mut v) = serde_json::from_str::<Value>(trimmed) {
+        let mut changed = false;
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(Value::String(s)) = obj.get_mut("apiKey")
+                && !s.trim().is_empty()
+                && !super::secret::is_protected(s)
+                && let Ok(enc) = super::secret::protect(s)
+            {
+                *s = enc;
+                changed = true;
+            }
+            if let Some(Value::Object(tts)) = obj.get_mut("tts")
+                && let Some(Value::String(s)) = tts.get_mut("apiKey")
+                && !s.trim().is_empty()
+                && !super::secret::is_protected(s)
+                && let Ok(enc) = super::secret::protect(s)
+            {
+                *s = enc;
+                changed = true;
+            }
+        }
+        if changed && let Ok(pretty) = serde_json::to_string_pretty(&v) {
+            return (pretty, true);
+        }
+        return (raw.to_string(), false);
+    }
+    super::secret::protect_raw_json_api_keys(raw)
 }
 
 /// 从文件重新读取（缺字段用默认值），写回完整模板，返回新配置
@@ -415,15 +507,22 @@ pub fn replace(mut c: Config) -> bool {
     ok
 }
 
-/// 序列化成和原版一样的 2 空格缩进 JSON
+/// 序列化成 2 空格缩进 JSON（落盘格式：非空 apiKey 与 tts.apiKey 统一以 DPAPI 密文写入）
 pub fn to_json(c: &Config) -> String {
-    serde_json::to_string_pretty(c).unwrap_or_default()
+    let mut disk = c.clone();
+    encrypt_one("apiKey", &mut disk.api_key);
+    encrypt_one("tts.apiKey", &mut disk.tts.api_key);
+    serde_json::to_string_pretty(&disk).unwrap_or_default()
 }
 
 fn write(c: &Config) -> bool {
+    write_to(&super::paths::config_file(), c)
+}
+
+fn write_to(path: &std::path::Path, c: &Config) -> bool {
     let s = to_json(c);
     if s.is_empty() { return false; }
-    if let Err(e) = super::save::write_atomic(&super::paths::config_file(), s.as_bytes()) {
+    if let Err(e) = super::save::write_atomic(path, s.as_bytes()) {
         super::log::log(&format!("config write failed {e}"));
         return false;
     }
@@ -494,9 +593,15 @@ mod tests {
         assert_eq!(c.extra.get("_说明"), Some(&Value::from("自定义")));
         assert_eq!(c.tts.extra.get("custom"), Some(&Value::Bool(true)));
         assert!(c.extra.contains_key("_moyu说明"));
-        // 写回再读，值不变
-        let again = parse(&to_json(&c));
-        assert_eq!(to_json(&again), to_json(&c));
+        // 写回再读，内存值不变，磁盘上是 DPAPI 密文
+        let serialized = to_json(&c);
+        assert!(!serialized.contains("\"k1\""));
+        assert!(!serialized.contains("\"t1\""));
+        let again = parse(&serialized);
+        assert_eq!(again.api_key, "k1");
+        assert_eq!(again.tts.api_key, "t1");
+        assert_eq!(again.extra.get("myField"), Some(&Value::from(1)));
+        assert_eq!(again.tts.extra.get("custom"), Some(&Value::Bool(true)));
     }
 
     #[test]
@@ -513,7 +618,8 @@ mod tests {
         c.model = "deepseek-flash".into();
         c.tts.volume = 0.5;
         c.reminders.water = 0;
-        let out: Value = serde_json::from_str(&to_json(&c)).unwrap();
+        let json_out = to_json(&c);
+        let out: Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(out["futureFlag"], serde_json::json!({"a":[1,2]}));
         assert_eq!(out["_说明"], "自定义说明");
         assert_eq!(out["reminders"]["snooze"], 5);
@@ -523,9 +629,14 @@ mod tests {
         assert_eq!(out["moyu"]["whitelist"], serde_json::json!(["code"]));
         assert_eq!(out["weatherCity"], "杭州");
         assert_eq!(out["model"], "deepseek-flash");
-        assert_eq!(out["apiKey"], "k");
-        // 再读一遍完全一样
-        assert_eq!(to_json(&parse(&to_json(&c))), to_json(&c));
+        assert!(out["apiKey"].as_str().unwrap().starts_with(crate::core::secret::DPAPI_PREFIX));
+        assert!(out["tts"]["apiKey"].as_str().unwrap().starts_with(crate::core::secret::DPAPI_PREFIX));
+        // 再读一遍内存字段完全一致
+        let again = parse(&json_out);
+        assert_eq!(again.api_key, "k");
+        assert_eq!(again.tts.api_key, "t");
+        assert_eq!(again.model, "deepseek-flash");
+        assert_eq!(again.weather_city, "杭州");
     }
 
     #[test]
@@ -573,5 +684,56 @@ mod tests {
         for u in ["https://api.openai.com/v1", "https://localhost.example.com/v1", "http://172.32.0.1", "http://8.8.8.8", "", "https://192.168.evil.com"] {
             assert!(!is_local_url(u), "{u}");
         }
+    }
+
+    #[test]
+    fn dpapi_migrates_legacy_plaintext_and_bak_files() {
+        let dir = std::env::temp_dir().join(format!("hakimi-dpapi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let bak1 = dir.join("config.json.bak");
+        let bak2 = dir.join("config.json.before-local-ai.bak");
+        std::fs::write(&cfg_path, r#"{"apiKey":"sk-main-plain-999","tts":{"apiKey":"sk-tts-plain-888"}}"#).unwrap();
+        std::fs::write(&bak1, r#"{"apiKey":"sk-bak1-plain-777","tts":{"apiKey":"sk-bak1-tts-666"}}"#).unwrap();
+        std::fs::write(&bak2, "{\n  \"apiKey\": \"sk-broken-bak-555\",\n  broken_json").unwrap();
+
+        let loaded = load_from_disk_in(&dir);
+        assert_eq!(loaded.api_key, "sk-main-plain-999");
+        assert_eq!(loaded.tts.api_key, "sk-tts-plain-888");
+
+        let disk_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!disk_cfg.contains("sk-main-plain-999"));
+        assert!(!disk_cfg.contains("sk-tts-plain-888"));
+        assert!(disk_cfg.contains("dpapi:"));
+
+        let disk_bak1 = std::fs::read_to_string(&bak1).unwrap();
+        assert!(!disk_bak1.contains("sk-bak1-plain-777"));
+        assert!(!disk_bak1.contains("sk-bak1-tts-666"));
+        assert!(disk_bak1.contains("dpapi:"));
+        let parsed_bak1 = parse(&disk_bak1);
+        assert_eq!(parsed_bak1.api_key, "sk-bak1-plain-777");
+        assert_eq!(parsed_bak1.tts.api_key, "sk-bak1-tts-666");
+
+        let disk_bak2 = std::fs::read_to_string(&bak2).unwrap();
+        assert!(!disk_bak2.contains("sk-broken-bak-555"));
+        assert!(disk_bak2.contains("dpapi:"));
+
+        // 二次加载密文配置，值完全还原
+        let reloaded = load_from_disk_in(&dir);
+        assert_eq!(reloaded.api_key, "sk-main-plain-999");
+        assert_eq!(reloaded.tts.api_key, "sk-tts-plain-888");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dpapi_bad_ciphertext_falls_back_to_empty() {
+        let c = parse(r#"{"provider":"openai","apiKey":"dpapi:!!!corrupted!!!","tts":{"apiKey":"dpapi:AAAA","volume":0.5}}"#);
+        assert_eq!(c.provider, "openai");
+        assert_eq!(c.api_key, "");
+        assert_eq!(c.tts.api_key, "");
+        assert!((c.tts.volume - 0.5).abs() < 1e-6);
     }
 }
